@@ -218,3 +218,144 @@ def test_screenplay_formats_disable_the_page_break_option(qapp, window, tmp_path
     qapp.processEvents()
     assert tab.break_combo.isEnabled()
     assert not tab.format_hint.text()
+
+
+# -- image projects ---------------------------------------------------------
+
+
+def make_photos(tmp_path, n: int = 2):
+    from conftest import render_text_image
+
+    paths = []
+    for i in range(n):
+        path = tmp_path / f"IMG_{i + 1:04d}.jpg"
+        render_text_image([f"Photo page {i + 1}"], size=(600, 800)).save(path)
+        paths.append(path)
+    return paths
+
+
+def test_images_open_as_a_project_of_scanned_pages(qapp, window, tmp_path):
+    window.import_tab.open_images(make_photos(tmp_path), "Letters")
+    pump(qapp, window)
+    context = window.context
+    assert context.is_open and context.doc.page_count == 2
+    assert context.db.project_info().source_kind == "images"
+    assert "2 scanned" in window.import_tab.summary_label.text()
+    # The page image comes through the same render path a PDF page uses.
+    assert context.doc.render_page(0, 72).size == (594, 792)
+
+
+def test_image_project_exports_beside_the_last_used_folder_not_app_data(
+    qapp, window, tmp_path
+):
+    window.context.settings.set("last_dir", str(tmp_path))
+    window.import_tab.open_images(make_photos(tmp_path), "My Letters")
+    pump(qapp, window)
+    assert window.export_tab.path_edit.text() == str(tmp_path / "My-Letters.md")
+
+
+def test_image_project_is_listed_for_reopening_and_reopens(qapp, window, tmp_path):
+    from rewriteocr.jobs.definitions import ReopenImagesJob, list_image_projects
+
+    window.import_tab.open_images(make_photos(tmp_path), "Letters")
+    pump(qapp, window)
+    window.context.close_project()
+
+    (project,) = list_image_projects()
+    assert (project.name, project.page_count) == ("Letters", 2)
+    window.import_tab._submit_open(ReopenImagesJob(project.sidecar_path), project.name)
+    pump(qapp, window)
+    assert window.context.is_open and window.context.doc.page_count == 2
+    assert "Resumed existing project" in window.import_tab.summary_label.text()
+
+
+# -- remote providers -------------------------------------------------------
+
+
+@pytest.fixture
+def provider_stub():
+    from conftest import StubProvider
+
+    server = StubProvider()
+    yield server
+    server.close()
+
+
+def open_scanned_with_remote(qapp, window, tmp_path, provider_stub):
+    from conftest import make_scanned_pdf
+
+    window.context.remotes.save(
+        "openai-compatible", provider_stub.base_url + "/v1", "test-model", False, "sk-ui-test"
+    )
+    window.context.model_status_changed.emit()
+    window.import_tab.open_path(make_scanned_pdf(tmp_path / "scan.pdf", n_pages=1))
+    pump(qapp, window)
+    tab = window.extract_tab
+    tab.engine_combo.setCurrentIndex(tab.engine_combo.findData("remote:openai-compatible"))
+    qapp.processEvents()
+    return tab
+
+
+def answer_dialogs(monkeypatch, button):
+    asked = []
+
+    def question(parent, title, text, *args, **kwargs):
+        asked.append(text)
+        return button
+
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", question)
+    return asked
+
+
+def test_local_engine_is_labelled_local(qapp, window, tmp_path):
+    pdf = make_born_digital_pdf(tmp_path / "prose.pdf", n_pages=1)
+    window.import_tab.open_path(pdf)
+    pump(qapp, window)
+    assert window.extract_tab.locality_label.text().startswith("Local:")
+
+
+def test_remote_run_asks_first_then_sends_and_records_provenance(
+    qapp, window, tmp_path, provider_stub, monkeypatch
+):
+    tab = open_scanned_with_remote(qapp, window, tmp_path, provider_stub)
+    host = provider_stub.base_url.removeprefix("http://")
+    assert tab.locality_label.text().startswith("Remote:") and host in tab.locality_label.text()
+
+    asked = answer_dialogs(monkeypatch, QtWidgets.QMessageBox.Yes)
+    provider_stub.reply(200, {
+        "model": "served-model",
+        "choices": [{"message": {"content": "Read by the remote."}, "finish_reason": "stop"}],
+    })
+    tab._start()
+    pump(qapp, window)
+
+    assert len(asked) == 1
+    assert "1 scanned page" in asked[0] and host in asked[0] and "test-model" in asked[0]
+    (request,) = provider_stub.requests
+    assert request.headers["authorization"] == "Bearer sk-ui-test"
+    page = window.context.db.get_page(0)
+    assert page.extracted_text == "Read by the remote."
+    assert page.engine_used == f"remote:openai-compatible@{host}"
+    assert page.model_id == "served-model"
+
+
+def test_declining_the_prompt_sends_nothing(qapp, window, tmp_path, provider_stub, monkeypatch):
+    tab = open_scanned_with_remote(qapp, window, tmp_path, provider_stub)
+    answer_dialogs(monkeypatch, QtWidgets.QMessageBox.Cancel)
+    tab._start()
+    pump(qapp, window)
+    assert provider_stub.requests == []
+    assert window.context.db.get_page(0).extracted_text is None
+    assert not window.context.db.has_egress_consent(
+        "openai-compatible", provider_stub.base_url.removeprefix("http://"), "test-model"
+    )
+
+
+def test_penalty_retry_is_unavailable_with_a_remote_engine(
+    qapp, window, tmp_path, provider_stub
+):
+    open_scanned_with_remote(qapp, window, tmp_path, provider_stub)
+    window.review_tab.show_page(0)
+    qapp.processEvents()
+    assert not window.review_tab.retry_btn.isEnabled()
+    assert "remote provider" in window.review_tab.retry_btn.toolTip()

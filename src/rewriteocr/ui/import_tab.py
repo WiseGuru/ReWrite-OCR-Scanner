@@ -18,19 +18,35 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from rewriteocr.core.page_source import IMAGE_FORMATS
 from rewriteocr.core.pdf_io import PdfDocument, PdfError, PdfPasswordError
-from rewriteocr.jobs.definitions import DiscardSidecarJob, OpenProjectJob, OpenResult
+from rewriteocr.core.sidecar import image_source_dir
+from rewriteocr.jobs.definitions import (
+    DiscardSidecarJob,
+    Job,
+    OpenImagesJob,
+    OpenProjectJob,
+    OpenResult,
+    ReopenImagesJob,
+    list_image_projects,
+)
 from rewriteocr.ui.dialogs.model_dialog import ModelDownloadDialog
 from rewriteocr.ui.state import ProjectContext
 
 log = logging.getLogger("rewriteocr.ui.import")
+
+_OPEN_JOBS = (OpenProjectJob, OpenImagesJob, ReopenImagesJob)
+# The dialog filter is a convenience; the decoded format decides what a file is.
+_IMAGE_FILTER = "Images ({})".format(
+    " ".join(f"*{ext}" for ext in (*IMAGE_FORMATS.values(), ".jpeg", ".tiff"))
+)
 
 
 class ImportTab(QWidget):
     def __init__(self, context: ProjectContext) -> None:
         super().__init__()
         self.context = context
-        self._open_job: OpenProjectJob | None = None
+        self._open_job: Job | None = None
         self._pending_password: str | None = None
 
         layout = QVBoxLayout(self)
@@ -38,6 +54,13 @@ class ImportTab(QWidget):
         self.open_btn = QPushButton("Open PDF...")
         self.open_btn.clicked.connect(self._pick_file)
         row.addWidget(self.open_btn)
+        self.images_btn = QPushButton("Open images...")
+        self.images_btn.setToolTip("Build a project from photos or scanned images.")
+        self.images_btn.clicked.connect(self._pick_images)
+        row.addWidget(self.images_btn)
+        self.reopen_btn = QPushButton("Reopen image project...")
+        self.reopen_btn.clicked.connect(self._pick_image_project)
+        row.addWidget(self.reopen_btn)
         self.file_label = QLabel("No document open.")
         row.addWidget(self.file_label, 1)
         layout.addLayout(row)
@@ -124,24 +147,67 @@ class ImportTab(QWidget):
         self._start_open(path, password)
 
     def _start_open(self, path: Path, password: str | None) -> None:
+        self._submit_open(OpenProjectJob(path, password), str(path), password)
+
+    def _submit_open(self, job: Job, label: str, password: str | None = None) -> None:
         self.context.close_project()
         self._pending_password = password
-        self.file_label.setText(str(path))
+        self.file_label.setText(label)
         self.status_label.setText("Opening...")
-        self._open_job = OpenProjectJob(path, password)
-        self.context.jobs.submit(self._open_job)
+        self._open_job = job
+        self.context.jobs.submit(job)
+
+    def _pick_images(self) -> None:
+        names, _ = QFileDialog.getOpenFileNames(
+            self, "Open images", self.context.settings.get("last_dir", ""), _IMAGE_FILTER
+        )
+        if not names:
+            return
+        # Pages follow file-name order, which is how cameras and scanners
+        # number them; a file dialog's own order differs by platform.
+        paths = sorted((Path(n) for n in names), key=lambda p: p.name.casefold())
+        self.context.settings.set("last_dir", str(paths[0].parent))
+        name, ok = QInputDialog.getText(
+            self, "Name this project",
+            f"{len(paths)} images will become the pages, in file-name order."
+            "\nProject name:",
+            text=paths[0].parent.name,
+        )
+        if ok:
+            self.open_images(paths, name.strip() or paths[0].parent.name)
+
+    def open_images(self, paths: list[Path], name: str) -> None:
+        """Import images as one project, or resume the project they belong to."""
+        self._submit_open(OpenImagesJob(paths, name), f"{name} ({len(paths)} images)")
+
+    def _pick_image_project(self) -> None:
+        projects = list_image_projects()
+        if not projects:
+            QMessageBox.information(
+                self, "No image projects", "No image project has been created yet."
+            )
+            return
+        labels = [f"{p.name} ({p.page_count} pages)" for p in projects]
+        label, ok = QInputDialog.getItem(
+            self, "Reopen image project", "Project:", labels, 0, False
+        )
+        if ok:
+            project = projects[labels.index(label)]
+            self._submit_open(ReopenImagesJob(project.sidecar_path), label)
 
     def _on_job_finished(self, job, result) -> None:
         if job is not self._open_job:
             return
         self._open_job = None
         assert isinstance(result, OpenResult)
-        if result.hash_mismatch:
-            self._handle_hash_mismatch(job.pdf_path, result)
-            return
-        self.context.attach_project(
-            job.pdf_path, result.sidecar_path, self._pending_password
-        )
+        if isinstance(job, OpenProjectJob):
+            if result.hash_mismatch:
+                self._handle_hash_mismatch(job.pdf_path, result)
+                return
+            source = job.pdf_path
+        else:
+            source = image_source_dir(result.sidecar_path)
+        self.context.attach_project(source, result.sidecar_path, self._pending_password)
         self._sync_mode_from_project()
         self._show_summary(result)
 
@@ -217,11 +283,11 @@ class ImportTab(QWidget):
             QMessageBox.critical(self, "Open failed", detail.splitlines()[0])
 
     def _on_job_message(self, job, text: str) -> None:
-        if isinstance(job, OpenProjectJob):
+        if isinstance(job, _OPEN_JOBS):
             self.status_label.setText(text)
 
     def _on_job_progress(self, job, done: int, total: int, _eta) -> None:
-        if isinstance(job, OpenProjectJob):
+        if isinstance(job, _OPEN_JOBS):
             self.status_label.setText(f"Classifying pages ({done}/{total})...")
 
     # -- model status --------------------------------------------------------

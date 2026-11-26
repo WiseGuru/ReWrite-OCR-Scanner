@@ -92,6 +92,16 @@ def low_yield_flag(
     )
 
 
+def truncated_flag(page_index: int) -> Flag:
+    return Flag(
+        page_index,
+        "truncated",
+        0.9,
+        "The OCR service stopped at its output limit, so the end of this page"
+        " may be missing. Re-extract it, or annotate it into smaller regions.",
+    )
+
+
 _MD_SYNTAX = re.compile(r"[#*_`|>\[\]()!-]|\d+\.")
 _WS = re.compile(r"\s+")
 _PUNCT = re.compile(r"[^\w\s]")

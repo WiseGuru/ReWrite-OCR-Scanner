@@ -25,6 +25,54 @@ LightOnOCR-2-1B, which has no official GGUF, so v1 of that model is
 pinned instead). mmproj files ship Q8_0 from upstream and are never
 quantized by us or offered as a user option.
 
+## Remote providers (`engines/remote/`, `modelmgr/providers.py`)
+
+Hosted OCR reached with the user's own API key. Security controls are in
+[SECURITY.md](SECURITY.md); this section is the structure.
+
+- **Registry.** The manifest's `providers` array (manifest version 2) is
+  parsed into `ProviderSpec` by `modelmgr/providers.py`: adapter, fixed or
+  editable base URL, default model, prompts, preprocess values, limits
+  (`max_image_bytes`, `max_response_bytes`, `timeout_s`, `max_retries`),
+  `max_tokens`, and an `options` map read only by that provider's adapter.
+  Nothing about a provider is hardcoded outside the manifest. `ModelSpec`
+  is unchanged and still requires a pinned revision and hash.
+- **One engine, three transports.** `RemoteEngine` implements `OCREngine`
+  and owns what must be identical everywhere: PNG encoding and the image
+  size cap, retries with backoff, provenance, and the truncation signal. A
+  `Transport` owns only the wire format:
+  - `openai_compat.py`: `POST <base>/chat/completions` over urllib, with
+    `model`, a data-URL image and the prompt. The output-limit field name
+    comes from `options.max_tokens_field` (`max_tokens`, or
+    `max_completion_tokens` for OpenAI itself). llama.cpp's
+    `repeat_penalty` and `repeat_last_n` are never sent, because strict
+    servers reject them.
+  - `anthropic_native.py`: the official SDK's Messages API, streamed, with
+    a base64 `image` block, `output_config.effort` from the manifest, no
+    sampling or thinking parameters, and server-side refusal fallback when
+    `options.refusal_fallback` is set. `stop_reason` is read before any
+    text: `refusal` raises `RemoteRefusalError` and `max_tokens` marks the
+    result truncated. The SDK's own retries are off so the engine's policy
+    is the only one.
+  - `mistral_ocr.py`: `POST <base>/ocr` with a `document` of type
+    `image_url`. The service takes no prompt. Its `![img-N.ext](img-N.ext)`
+    placeholders for pictures it cut out are removed.
+- **Errors.** `RemoteEngineError` and its subclasses are page-level and
+  never derive from `EngineCrashedError`, so a remote failure cannot reach
+  the restart-on-CPU path. `RemoteAuthError` and `EgressNotConsentedError`
+  are `EngineFatalError` and end the run.
+- **Capabilities.** Providers set `penalty_retry` false, which disables the
+  review tab's "retry at higher penalty" with a tooltip.
+- **Profiles.** `engines/remote/profiles.py` (`RemoteProfiles`) holds the
+  user's saved base URL, model and local-network option per provider in
+  `settings.json` under `remote_profiles`, and the key in the secret
+  store. `selection()` returns a `RemoteSelection` only for a usable
+  profile; a hosted provider with no key is not usable.
+- **Selection.** `ExtractOptions.remote` carries the run's
+  `RemoteSelection`. `build_engines` then makes the remote engine the
+  primary, keeps Tesseract as the local cross-check, takes preprocess
+  values from the provider, and starts no model server.
+
 ## llama-server lifecycle (`engines/llama_server.py`)
 
 `LlamaServerManager` owns the subprocess; nothing else talks to it, and the
@@ -53,12 +101,17 @@ manifest prompt (`page`/`region`/`table`). Sampling comes from the manifest;
 the only per-request override is `repeat_penalty` for the review tab's
 "retry at higher penalty" action (+0.25 over manifest). A dead server maps
 to `EngineCrashedError` so the pipeline can distinguish crash from bad
-request.
+request. An error names the HTTP status and the server's `error.type`
+only, and an unexpected response is described by its top-level keys: a
+response body can quote the page, so it never reaches an exception or the
+log. Each result carries the model id and pinned revision.
 
 ## Tesseract (`engines/tesseract_engine.py`)
 
 Subprocess only (no pytesseract). Found via settings override, PATH, then
-the standard Windows install dirs; fully optional. Three roles:
+the standard Windows install dirs; fully optional. The same override is
+used by the startup probe and by extraction, as is `llama_server_path`.
+Three roles:
 
 1. Fallback OCR engine (page PSM 3, region PSM 6).
 2. Cross-check text for the `engine_disagreement` flag (run on CPU in

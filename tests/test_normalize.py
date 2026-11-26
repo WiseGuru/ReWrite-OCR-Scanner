@@ -20,3 +20,8 @@ def test_collapses_blank_runs_and_line_endings():
 
 def test_strips_zero_width_characters():
     assert normalize_markdown("a​b") == "ab"
+
+
+def test_drops_characters_xml_cannot_hold_but_keeps_tabs_and_newlines():
+    text = "a\x00b\x07c\x0bd\x0ce\x1bf\x7fg\ufffeh\ud800i\tj\nk"
+    assert normalize_markdown(text) == "abcdefghi\tj\nk"

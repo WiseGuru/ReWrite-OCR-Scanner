@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 from rewriteocr.jobs.definitions import ExtractJob
 from rewriteocr.pipeline.extract import ExtractOptions
 from rewriteocr.ui.dialogs.annotate_dialog import AnnotateDialog
+from rewriteocr.ui.dialogs.remote_dialog import confirm_egress
 from rewriteocr.ui.pagestrip import severity_color
 from rewriteocr.ui.state import ProjectContext
 
@@ -197,10 +198,16 @@ class ReviewTab(QWidget):
             self.flag_banner.setVisible(True)
         else:
             self.flag_banner.setVisible(False)
+        remote = self.context.active_remote()
         self.retry_btn.setEnabled(
             any(f.kind == "repetition" for f in flags)
+            and remote is None
             and self.context.selected_model() is not None
             and not self.context.read_only
+        )
+        self.retry_btn.setToolTip(
+            "" if remote is None
+            else "Not available with a remote provider, which has no repeat penalty to raise."
         )
         self._update_position_label()
         self.page_shown.emit(index)
@@ -268,13 +275,22 @@ class ReviewTab(QWidget):
         return answer == QMessageBox.Yes
 
     def _submit_reextract(self, index: int, repeat_penalty: float | None) -> None:
+        """Re-extract with the engine chosen on the Extract tab."""
+        remote = self.context.active_remote()
+        page = self.context.db.get_page(index)
+        if remote is not None and page.classification != "born_digital":
+            if not confirm_egress(self, self.context, remote, 1):
+                return
         selected = self.context.selected_model()
         opts = ExtractOptions(
             page_indices=[index],
             clear_edited=True,
             repeat_penalty_override=repeat_penalty,
+            llama_server_path=self.context.env.llama_server_path,
+            tesseract_path=self.context.env.tesseract_path,
+            remote=remote,
         )
-        if selected:
+        if selected and remote is None:
             opts.spec, opts.quant_name = selected
         self.context.jobs.submit(
             ExtractJob(

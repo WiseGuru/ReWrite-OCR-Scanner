@@ -52,6 +52,16 @@
       "note": "A change users can see (a control, a workflow step, an output difference) updates the wiki and, if affected, the README."
     },
     {
+      "name": "Security surface -> SECURITY.md",
+      "when": [
+        "src/rewriteocr/engines/remote/",
+        "src/rewriteocr/core/image_import.py",
+        "src/rewriteocr/ui/dialogs/remote_dialog.py"
+      ],
+      "require": ["docs/SECURITY.md"],
+      "note": "Key storage, URL policy, egress consent, response limits and file limits are described control by control in SECURITY.md."
+    },
+    {
       "name": "Release plumbing -> RELEASING.md",
       "when": [
         ".github/workflows/release.yml",

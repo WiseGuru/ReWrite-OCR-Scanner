@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from rewriteocr.core.image_import import project_slug
 from rewriteocr.core.models import ExportOptions, StitchLog
 from rewriteocr.jobs.definitions import ExportJob
 from rewriteocr.pipeline.formats import format_spec, formats_for_mode
@@ -149,8 +150,17 @@ class ExportTab(QWidget):
         self.mode_combo.blockSignals(False)
         self._populate_formats(mode)
         if self.context.pdf_path is not None:
-            default = self.context.pdf_path.with_suffix(self._spec().suffix)
-            self.path_edit.setText(str(default))
+            self.path_edit.setText(str(self._default_export_path()))
+
+    def _default_export_path(self) -> Path:
+        source, suffix = self.context.pdf_path, self._spec().suffix
+        if not source.is_dir():
+            return source.with_suffix(suffix)
+        # An image project's pages live in app data; suggest the folder the
+        # user last picked files from instead.
+        name = project_slug(self.context.db.project_info().source_filename)
+        folder = self.context.settings.get("last_dir", "") or str(Path.home())
+        return Path(folder) / f"{name}{suffix}"
 
     def _sync_extension(self) -> None:
         text = self.path_edit.text().strip()

@@ -13,6 +13,7 @@ import shutil
 from pathlib import Path
 
 from rewriteocr.core.models import ExportOptions, StitchLog
+from rewriteocr.core.normalize import strip_unprintable
 from rewriteocr.core.sidecar import SidecarDB
 from rewriteocr.core.stitching import stitch_pages
 
@@ -21,8 +22,12 @@ PAGE_BREAK_RULE = "\n---\n"
 
 
 def collect_page_texts(sidecar: SidecarDB) -> list[str]:
-    """Effective text per page, empty string for unextracted pages."""
-    return [p.effective_text or "" for p in sidecar.get_pages()]
+    """Effective text per page, empty string for unextracted pages.
+
+    Every exporter reads through here, so this is where text stored before
+    the normalizer dropped control characters, or pasted in by the user,
+    is made safe to write as XML."""
+    return [strip_unprintable(p.effective_text or "") for p in sidecar.get_pages()]
 
 
 def assemble_markdown(

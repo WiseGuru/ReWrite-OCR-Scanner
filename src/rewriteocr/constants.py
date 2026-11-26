@@ -2,7 +2,9 @@
 
 APP_NAME = "ReWriteOCR"
 # 2: project.document_mode, which selects the screenplay exporters.
-SCHEMA_VERSION = 2
+# 3: project.source_kind, which tells a PDF project from an image project.
+# 4: egress_consent, the remote providers this project's pages may go to.
+SCHEMA_VERSION = 4
 SIDECAR_SUFFIX = ".ocrproj"
 
 # Base of the port range probed for the embedded llama-server instance.

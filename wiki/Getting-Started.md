@@ -18,6 +18,24 @@ for the password.
 If you opened this PDF before, the app finds your earlier progress
 automatically, even if the file was moved or renamed; see [[Data-Storage]].
 
+### Starting from photos or scanned images
+
+**Open images...** builds a project from several image files instead of a
+PDF: phone photos of pages, or a scanner's output. Select all the pages at
+once and give the project a name.
+
+- Pages are ordered by file name, which is how cameras and scanners number
+  them. Rename the files first if they need a different order.
+- JPEG, PNG, WebP and single-page TIFF files are accepted, up to 2000
+  images per project and 100 MB per image.
+- Photos taken sideways are turned upright automatically.
+- The images are copied into the app's data folder, so the project keeps
+  working if the originals are moved or deleted.
+- Every page is treated as scanned and read by the OCR engine.
+
+Selecting the same images again resumes the same project. **Reopen image
+project...** lists the image projects you have already made.
+
 ## 2. Rules (optional)
 
 Skip this unless you already know the document's layout. Here you can draw

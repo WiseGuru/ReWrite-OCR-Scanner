@@ -1,6 +1,7 @@
-"""Sidecar project file: SQLite next to the source PDF (spec section 4).
+"""Sidecar project file: one SQLite database per project, kept in the app
+data directory (spec section 4).
 
-The source PDF is never modified. One SidecarDB instance per thread; SQLite
+The source is never modified. One SidecarDB instance per thread; SQLite
 connections are never shared across threads. WAL mode plus one transaction
 per page write gives the crash safety the spec requires: a crash on page 240
 keeps pages 1-239.
@@ -23,6 +24,7 @@ from rewriteocr.core.models import (
     PageRecord,
     ProjectInfo,
     Region,
+    SourceKind,
 )
 
 
@@ -40,7 +42,8 @@ CREATE TABLE IF NOT EXISTS project (
   schema_version    INTEGER NOT NULL,
   created_at        TEXT NOT NULL,
   modified_at       TEXT NOT NULL,
-  document_mode     TEXT NOT NULL DEFAULT 'prose'
+  document_mode     TEXT NOT NULL DEFAULT 'prose',
+  source_kind       TEXT NOT NULL DEFAULT 'pdf'
 );
 
 CREATE TABLE IF NOT EXISTS pages (
@@ -86,6 +89,17 @@ CREATE TABLE IF NOT EXISTS figures (
 );
 """
 
+# Also run by the schema 4 migration, so a new and a migrated sidecar agree.
+EGRESS_CONSENT_DDL = """
+CREATE TABLE IF NOT EXISTS egress_consent (
+  provider   TEXT NOT NULL,
+  host       TEXT NOT NULL,
+  model      TEXT NOT NULL,
+  granted_at TEXT NOT NULL,
+  PRIMARY KEY (provider, host, model)
+);
+"""
+
 
 def now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
@@ -99,6 +113,17 @@ def sidecar_path_for(pdf_path: Path) -> Path:
     pdf_path = Path(pdf_path)
     key = hashlib.sha1(str(pdf_path.resolve()).encode("utf-8")).hexdigest()[:10]
     return projects_dir() / f"{pdf_path.stem}-{key}{SIDECAR_SUFFIX}"
+
+
+def sidecar_path_for_images(slug: str, source_hash: str) -> Path:
+    """An image project has no single source file to key on, so its name is
+    keyed to its content: the same images in the same order reopen it."""
+    return projects_dir() / f"{slug}-{source_hash[:10]}{SIDECAR_SUFFIX}"
+
+
+def image_source_dir(sidecar_path: Path) -> Path:
+    """Where an image project's pages are kept, beside its sidecar."""
+    return sidecar_path.parent / (sidecar_path.stem + "_source")
 
 
 class SidecarDB:
@@ -125,16 +150,21 @@ class SidecarDB:
     # -- project lifecycle ---------------------------------------------------
 
     def initialize(
-        self, source_hash: str, source_filename: str, page_count: int
+        self,
+        source_hash: str,
+        source_filename: str,
+        page_count: int,
+        source_kind: SourceKind = "pdf",
     ) -> None:
         ts = now_iso()
         with self._conn:
-            self._conn.executescript(DDL)
+            self._conn.executescript(DDL + EGRESS_CONSENT_DDL)
             self._conn.execute(
                 "INSERT INTO project (id, source_hash, source_filename, source_page_count,"
-                " app_version, schema_version, created_at, modified_at)"
-                " VALUES (1, ?, ?, ?, ?, ?, ?, ?)",
-                (source_hash, source_filename, page_count, __version__, SCHEMA_VERSION, ts, ts),
+                " app_version, schema_version, created_at, modified_at, source_kind)"
+                " VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (source_hash, source_filename, page_count, __version__, SCHEMA_VERSION,
+                 ts, ts, source_kind),
             )
 
     def project_info(self) -> ProjectInfo:
@@ -151,10 +181,11 @@ class SidecarDB:
             created_at=row["created_at"],
             modified_at=row["modified_at"],
             # Read defensively: project_info() is called by check_schema()
-            # before the v2 migration has added the column.
+            # before the migrations have added these columns.
             document_mode=(
                 row["document_mode"] if "document_mode" in keys else "prose"
             ) or "prose",
+            source_kind=row["source_kind"] if "source_kind" in keys else "pdf",
         )
 
     def _has_column(self, table: str, column: str) -> bool:
@@ -176,12 +207,44 @@ class SidecarDB:
                     "ALTER TABLE project ADD COLUMN document_mode TEXT NOT NULL"
                     " DEFAULT 'prose'"
                 )
+        if info.schema_version < 3 and not self._has_column("project", "source_kind"):
+            with self._conn:
+                self._conn.execute(
+                    "ALTER TABLE project ADD COLUMN source_kind TEXT NOT NULL"
+                    " DEFAULT 'pdf'"
+                )
+        if info.schema_version < 4:
+            with self._conn:
+                self._conn.executescript(EGRESS_CONSENT_DDL)
         if info.schema_version < SCHEMA_VERSION:
             with self._conn:
                 self._conn.execute(
                     "UPDATE project SET schema_version = ?, modified_at = ? WHERE id = 1",
                     (SCHEMA_VERSION, now_iso()),
                 )
+
+    # -- egress consent ------------------------------------------------------
+
+    def grant_egress_consent(self, provider: str, host: str, model: str) -> None:
+        """Record that the user agreed to send this project's scanned pages
+        to this provider, host and model."""
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO egress_consent (provider, host, model, granted_at)"
+                " VALUES (?, ?, ?, ?)",
+                (provider, host, model, now_iso()),
+            )
+
+    def has_egress_consent(self, provider: str, host: str, model: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM egress_consent WHERE provider = ? AND host = ? AND model = ?",
+            (provider, host, model),
+        ).fetchone()
+        return row is not None
+
+    def revoke_egress_consent(self) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM egress_consent")
 
     def set_document_mode(self, mode: DocumentMode) -> None:
         with self._conn:

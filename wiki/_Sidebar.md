@@ -4,6 +4,7 @@ Getting going
 - [[Installation]]
 - [[Getting-Started]]
 - [[Models]]
+- [[Remote-Providers]]
 
 Reference
 - [[Region-Rules-and-Annotation]]

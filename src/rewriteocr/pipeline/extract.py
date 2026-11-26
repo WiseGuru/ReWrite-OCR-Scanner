@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -21,6 +22,7 @@ from rewriteocr.core.flags import (
     engine_disagreement_flag,
     low_yield_flag,
     repetition_flag,
+    truncated_flag,
 )
 from rewriteocr.core.models import (
     FigureRef,
@@ -31,7 +33,8 @@ from rewriteocr.core.models import (
     RegionHints,
 )
 from rewriteocr.core.normalize import normalize_markdown
-from rewriteocr.core.pdf_io import PdfDocument, PdfPageDamagedError
+from rewriteocr.core.page_source import PageSource, open_source
+from rewriteocr.core.pdf_io import PdfPageDamagedError
 from rewriteocr.core.preprocess import estimate_skew, ink_ratio, prepare_model_image
 from rewriteocr.core.rules import (
     filter_glyphs_excluding,
@@ -41,13 +44,17 @@ from rewriteocr.core.rules import (
 )
 from rewriteocr.core.sidecar import SidecarDB
 from rewriteocr.core.triage import classify_page
-from rewriteocr.engines.base import EngineCrashedError, EngineError
-from rewriteocr.engines.llama_server import LlamaServerManager
-from rewriteocr.engines.tesseract_engine import TesseractEngine
-from rewriteocr.engines.vlm_engine import VLMEngine
+from rewriteocr.engines.base import (
+    EgressNotConsentedError,
+    EngineCrashedError,
+    EngineError,
+    EngineFatalError,
+    OCREngine,
+)
+from rewriteocr.engines.remote.engine import RemoteSelection
 from rewriteocr.jobs.control import JobControl
-from rewriteocr.modelmgr import store
 from rewriteocr.modelmgr.manifest import ModelSpec
+from rewriteocr.pipeline.engine_factory import EngineSet, build_engines
 
 log = logging.getLogger("rewriteocr.pipeline")
 
@@ -85,6 +92,11 @@ class ExtractOptions:
     clear_edited: bool = False
     repeat_penalty_override: float | None = None
     figures_dir: Path | None = None
+    # Executables the user pointed the app at; None searches PATH.
+    llama_server_path: str | None = None
+    tesseract_path: str | None = None
+    # Set: scanned pages are sent to this provider instead of a local model.
+    remote: RemoteSelection | None = None
 
 
 @dataclass
@@ -96,14 +108,15 @@ class ExtractStats:
 
 
 def run_triage(
-    pdf_path: Path,
+    source_path: Path,
     sidecar: SidecarDB,
     control: JobControl,
     reporter: Reporter,
     password: str | None = None,
 ) -> list[PageRecord]:
-    """Classify every page and populate the pages table."""
-    with PdfDocument(pdf_path, password=password) as doc:
+    """Classify every page and populate the pages table. `source_path` is a
+    PDF, or an image project's page folder."""
+    with open_source(source_path, password=password) as doc:
         records: list[PageRecord] = []
         for i in range(doc.page_count):
             control.checkpoint()
@@ -127,10 +140,25 @@ def run_triage(
 
 
 @dataclass
-class _EngineSet:
-    vlm: VLMEngine | None
-    tesseract: TesseractEngine | None
-    manager: LlamaServerManager | None
+class _PageRead:
+    markdown: str = ""
+    engines_used: list[str] = field(default_factory=list)
+    # The model behind the first model-backed result, for page provenance.
+    model_id: str | None = None
+    model_revision: str | None = None
+    cross_text: str | None = None
+    truncated: bool = False
+
+    def note(self, result) -> None:
+        self.truncated = self.truncated or result.truncated
+        if result.engine_id not in self.engines_used:
+            self.engines_used.append(result.engine_id)
+        if self.model_id is None and result.model_id is not None:
+            self.model_id, self.model_revision = result.model_id, result.model_revision
+
+    @property
+    def engine_used(self) -> str:
+        return "+".join(self.engines_used)
 
 
 def _region_sort_key(r: Region):
@@ -157,10 +185,10 @@ def _mask_regions(image: Image.Image, regions: list[Region]) -> Image.Image:
 class _PageExtractor:
     def __init__(
         self,
-        doc: PdfDocument,
+        doc: PageSource,
         sidecar: SidecarDB,
         regions: list[Region],
-        engines: _EngineSet,
+        engines: EngineSet,
         opts: ExtractOptions,
         control: JobControl,
         reporter: Reporter,
@@ -174,19 +202,16 @@ class _PageExtractor:
         self.control = control
         self.reporter = reporter
         self.stats = stats
-        self.render_dpi = opts.spec.preprocess.dpi if opts.spec else DEFAULT_RENDER_DPI
-        self._tess_pool = ThreadPoolExecutor(max_workers=1) if engines.tesseract else None
+        self.render_dpi = (
+            engines.preprocess.dpi if engines.preprocess else DEFAULT_RENDER_DPI
+        )
+        self._cross_pool = ThreadPoolExecutor(max_workers=1) if engines.crosscheck else None
 
     def close(self) -> None:
-        if self._tess_pool:
-            self._tess_pool.shutdown(wait=False, cancel_futures=True)
+        if self._cross_pool:
+            self._cross_pool.shutdown(wait=False, cancel_futures=True)
 
     # -- helpers -------------------------------------------------------------
-
-    def _model_meta(self) -> tuple[str | None, str | None]:
-        if self.opts.spec:
-            return self.opts.spec.id, self.opts.spec.revision
-        return None, None
 
     def _render_for_model(self, page: PageRecord) -> tuple[Image.Image, float]:
         rendered = self.doc.render_page(page.page_index, self.render_dpi, page.rotation)
@@ -195,8 +220,8 @@ class _PageExtractor:
             angle = estimate_skew(rendered)
             if angle:
                 self.sidecar.set_deskew_angle(page.page_index, angle)
-        if self.opts.spec:
-            image = prepare_model_image(rendered, angle, self.opts.spec.preprocess)
+        if self.engines.preprocess:
+            image = prepare_model_image(rendered, angle, self.engines.preprocess)
         else:
             image = prepare_model_image_no_spec(rendered, angle)
         return image, angle
@@ -207,24 +232,22 @@ class _PageExtractor:
         return self.sidecar.path.parent / (self.sidecar.path.stem + "_figures")
 
     def _choose_region_engine(
-        self, image: Image.Image, region: Region, page_index: int
-    ):
+        self, image: Image.Image, region: Region, page_index: int, primary: OCREngine
+    ) -> OCREngine:
         """VLMs loop on very short fragments; below min_region_lines the
-        region routes to Tesseract. Never silent: recorded in stats and
-        reported."""
-        vlm, tess = self.engines.vlm, self.engines.tesseract
-        if vlm is None:
-            return tess
-        if tess is None:
-            return vlm
-        min_lines = vlm.capabilities().min_region_lines
+        region routes to the cross-check engine. Never silent: recorded in
+        stats and reported."""
+        oracle = self.engines.crosscheck
+        if oracle is None:
+            return primary
+        min_lines = primary.capabilities().min_region_lines
         if min_lines <= 0 or region.kind in ("table", "figure"):
-            return vlm
+            return primary
         rn = region.normalized()
         try:
-            n_lines = tess.count_lines_in_region(image, rn.x0, rn.y0, rn.x1, rn.y1)
+            n_lines = oracle.count_lines_in_region(image, rn.x0, rn.y0, rn.x1, rn.y1)
         except EngineError:
-            return vlm
+            return primary
         if n_lines < min_lines:
             if page_index not in self.stats.engine_switches:
                 self.stats.engine_switches.append(page_index)
@@ -232,8 +255,8 @@ class _PageExtractor:
                 f"Page {page_index + 1}: a small region was read with Tesseract"
                 f" because it has fewer than {min_lines} text lines."
             )
-            return tess
-        return vlm
+            return oracle
+        return primary
 
     # -- born-digital path ---------------------------------------------------
 
@@ -295,8 +318,7 @@ class _PageExtractor:
 
     # -- scanned path --------------------------------------------------------
 
-    def extract_scanned(self, page: PageRecord) -> tuple[str, str, str | None]:
-        """Returns (markdown, engine_used, tesseract_text_for_crosscheck)."""
+    def extract_scanned(self, page: PageRecord) -> _PageRead:
         idx = page.page_index
         image, _ = self._render_for_model(page)
         page_regions = regions_for_page(self.regions, idx)
@@ -313,11 +335,7 @@ class _PageExtractor:
         explicit_layout = any(r.kind in ("column", "heading") for r in structural)
         masked = _mask_regions(image, excludes)
 
-        primary = (
-            self.engines.tesseract
-            if (self.opts.engine == "tesseract" or self.engines.vlm is None)
-            else self.engines.vlm
-        )
+        primary = self.engines.primary
         if primary is None:
             raise EngineError(
                 "No OCR engine is available for scanned pages. Download a model"
@@ -325,17 +343,13 @@ class _PageExtractor:
             )
 
         cross_future: Future | None = None
-        if (
-            self._tess_pool is not None
-            and primary is self.engines.vlm
-            and self.engines.tesseract is not None
-        ):
-            tess = self.engines.tesseract
-            cross_future = self._tess_pool.submit(
-                lambda: tess.extract_page(masked, PageHints(page_index=idx)).markdown
+        if self._cross_pool is not None:
+            oracle = self.engines.crosscheck
+            cross_future = self._cross_pool.submit(
+                lambda: oracle.extract_page(masked, PageHints(page_index=idx)).markdown
             )
 
-        engines_used: list[str] = []
+        read = _PageRead()
         if structural and not explicit_layout:
             # Page-level read with table and figure areas masked out, then
             # the carve-outs appended in their explicit order.
@@ -347,7 +361,7 @@ class _PageExtractor:
                 lambda: primary.extract_page(page_masked, hints)
             )
             parts = [normalize_markdown(result.markdown)]
-            engines_used.append(result.engine_id)
+            read.note(result)
             figure_seq = 0
             for region in structural:
                 self.control.checkpoint()
@@ -362,7 +376,7 @@ class _PageExtractor:
                     parts.append(f"![Figure]({rel})")
                     continue
                 crop = figures_mod.crop_region(masked, region)
-                engine = self._choose_region_engine(masked, region, idx)
+                engine = self._choose_region_engine(masked, region, idx, primary)
                 region_hints = RegionHints(page_index=idx, kind="table")
                 r = self._run_with_crash_fallback(
                     lambda e=engine, c=crop, h=region_hints: e.extract_region(c, h)
@@ -370,9 +384,8 @@ class _PageExtractor:
                 text = normalize_markdown(r.markdown)
                 if text:
                     parts.append(text)
-                if r.engine_id not in engines_used:
-                    engines_used.append(r.engine_id)
-            markdown = "\n\n".join(p for p in parts if p)
+                read.note(r)
+            read.markdown = "\n\n".join(p for p in parts if p)
         elif structural:
             parts: list[str] = []
             figure_seq = 0
@@ -389,7 +402,7 @@ class _PageExtractor:
                     parts.append(f"![Figure]({rel})")
                     continue
                 crop = figures_mod.crop_region(masked, region)
-                engine = self._choose_region_engine(masked, region, idx)
+                engine = self._choose_region_engine(masked, region, idx, primary)
                 hints = RegionHints(
                     page_index=idx,
                     kind=region.kind if region.kind == "table" else "column",
@@ -404,9 +417,8 @@ class _PageExtractor:
                     text = "#" * level + " " + " ".join(text.split())
                 if text:
                     parts.append(text)
-                if result.engine_id not in engines_used:
-                    engines_used.append(result.engine_id)
-            markdown = "\n\n".join(parts)
+                read.note(result)
+            read.markdown = "\n\n".join(parts)
         else:
             hints = PageHints(
                 page_index=idx, repeat_penalty_override=self.opts.repeat_penalty_override
@@ -414,19 +426,18 @@ class _PageExtractor:
             result = self._run_with_crash_fallback(
                 lambda: primary.extract_page(masked, hints)
             )
-            markdown = normalize_markdown(result.markdown)
-            engines_used.append(result.engine_id)
+            read.markdown = normalize_markdown(result.markdown)
+            read.note(result)
 
-        cross_text: str | None = None
         if cross_future is not None:
             try:
-                cross_text = cross_future.result(timeout=300)
+                read.cross_text = cross_future.result(timeout=300)
             except Exception as exc:  # cross-check is advisory, never fatal
                 log.warning("Tesseract cross-check failed on page %d: %s", idx, exc)
-        return markdown, "+".join(engines_used), cross_text
+        return read
 
     def _run_with_crash_fallback(self, call):
-        """On a dead server (OOM or crash), drop to CPU and retry, up to the
+        """On a dead backend (OOM or crash), recover and retry, up to the
         restart cap. The run is flagged via stats.device_fallback."""
         attempts = 0
         while True:
@@ -434,16 +445,16 @@ class _PageExtractor:
                 return call()
             except EngineCrashedError as exc:
                 attempts += 1
-                manager = self.engines.manager
-                if manager is None or attempts > MAX_CRASH_RESTARTS:
+                recover = self.engines.recover
+                if recover is None or attempts > MAX_CRASH_RESTARTS:
                     raise
                 log.warning("Engine crashed (%s); restarting on CPU", exc)
                 self.reporter.message(
                     "The model backend stopped responding; continuing on CPU."
                 )
-                manager.start_cpu()
+                device = recover()
                 self.stats.device_fallback = True
-                self.reporter.device_changed("cpu")
+                self.reporter.device_changed(device)
 
     # -- flags ---------------------------------------------------------------
 
@@ -477,15 +488,30 @@ def prepare_model_image_no_spec(rendered: Image.Image, deskew_angle: float) -> I
     return apply_deskew(rendered, deskew_angle)
 
 
+def _require_egress_consent(sidecar: SidecarDB, remote: RemoteSelection) -> None:
+    """Refuse to send a page anywhere the user has not agreed to for this
+    project. The UI asks first; this is the check that cannot be skipped."""
+    host = remote.validated_url().host
+    if not sidecar.has_egress_consent(remote.provider.id, host, remote.model):
+        raise EgressNotConsentedError(
+            f"This project has no recorded consent to send pages to"
+            f" {remote.provider.display_name} at {host} ({remote.model})."
+        )
+
+
 def extract_document(
-    pdf_path: Path,
+    source_path: Path,
     sidecar: SidecarDB,
     opts: ExtractOptions,
     control: JobControl,
     reporter: Reporter,
     password: str | None = None,
+    engines: EngineSet | None = None,
 ) -> ExtractStats:
-    """Extract the selected pages, committing each page atomically."""
+    """Extract the selected pages, committing each page atomically.
+
+    `engines` is for callers that own their engines' lifetime (tests);
+    left out, the run builds its own from `opts` and stops them at the end."""
     stats = ExtractStats()
     pages = sidecar.get_pages()
     if opts.page_indices is not None:
@@ -499,70 +525,63 @@ def extract_document(
 
     regions = sidecar.list_regions()
     needs_model = any(p.classification != "born_digital" for p in targets)
-
-    manager: LlamaServerManager | None = None
-    vlm: VLMEngine | None = None
-    from rewriteocr.engines.tesseract_engine import find_tesseract
-
-    tess_path = find_tesseract()
-    tesseract = TesseractEngine(tess_path) if tess_path else None
-
-    try:
-        if needs_model and opts.spec and opts.engine != "tesseract":
-            quant = opts.spec.quant(opts.quant_name or opts.spec.quants[0].name)
-            manager = LlamaServerManager(
-                model_path=store.quant_path(opts.spec, quant),
-                mmproj_path=store.mmproj_path(opts.spec),
-                context_size=opts.spec.context_size,
+    if engines is None and opts.remote is not None and needs_model:
+        _require_egress_consent(sidecar, opts.remote)
+    with ExitStack() as stack:
+        if engines is None:
+            engines = stack.enter_context(
+                build_engines(
+                    spec=opts.spec,
+                    quant_name=opts.quant_name,
+                    mode=opts.engine,
+                    needs_model=needs_model,
+                    llama_server_path=opts.llama_server_path,
+                    tesseract_path=opts.tesseract_path,
+                    reporter=reporter,
+                    remote=opts.remote,
+                    cancel=control.checkpoint,
+                )
             )
-            reporter.message(f"Starting {opts.spec.display_name}...")
-            manager.start()
-            reporter.device_changed(manager.device)
-            if manager.device == "cpu":
-                stats.device_fallback = True
-            vlm = VLMEngine(opts.spec, manager)
-
-        with PdfDocument(pdf_path, password=password) as doc:
-            engines = _EngineSet(vlm=vlm, tesseract=tesseract, manager=manager)
-            extractor = _PageExtractor(
-                doc, sidecar, regions, engines, opts, control, reporter, stats
-            )
-            durations: dict[str, list[float]] = {"born": [], "scanned": []}
+        if engines.device == "cpu":
+            stats.device_fallback = True
+        doc = stack.enter_context(open_source(source_path, password=password))
+        extractor = _PageExtractor(
+            doc, sidecar, regions, engines, opts, control, reporter, stats
+        )
+        stack.callback(extractor.close)
+        durations: dict[str, list[float]] = {"born": [], "scanned": []}
+        for n, page in enumerate(targets):
+            control.checkpoint()
+            started = time.monotonic()
             try:
-                for n, page in enumerate(targets):
-                    control.checkpoint()
-                    started = time.monotonic()
-                    model_id, model_rev = (None, None)
-                    try:
-                        if page.classification == "born_digital":
-                            markdown = extractor.extract_born_digital(page)
-                            engine_used = TEXT_LAYER_ENGINE_ID
-                            cross = None
-                        else:
-                            markdown, engine_used, cross = extractor.extract_scanned(page)
-                            if engine_used.startswith("vlm:") and opts.spec:
-                                model_id, model_rev = opts.spec.id, opts.spec.revision
-                        flags = extractor.compute_flags(page, markdown, cross)
-                        sidecar.write_page_result(
-                            page.page_index, markdown, engine_used, model_id, model_rev,
-                            flags, clear_edited=opts.clear_edited,
-                        )
-                        stats.pages_done += 1
-                    except (PdfPageDamagedError, EngineError) as exc:
-                        log.error("Page %d failed: %s", page.page_index, exc)
-                        stats.pages_failed.append(page.page_index)
-                        reporter.message(f"Page {page.page_index + 1} failed: {exc}")
-                    finally:
-                        kind = "born" if page.classification == "born_digital" else "scanned"
-                        durations[kind].append(time.monotonic() - started)
-                    reporter.page_done(page.page_index)
-                    eta = _estimate_eta(targets[n + 1 :], durations)
-                    reporter.progress(n + 1, len(targets), eta)
+                if page.classification == "born_digital":
+                    read = _PageRead(
+                        markdown=extractor.extract_born_digital(page),
+                        engines_used=[TEXT_LAYER_ENGINE_ID],
+                    )
+                else:
+                    read = extractor.extract_scanned(page)
+                flags = extractor.compute_flags(page, read.markdown, read.cross_text)
+                if read.truncated:
+                    flags.append(truncated_flag(page.page_index))
+                sidecar.write_page_result(
+                    page.page_index, read.markdown, read.engine_used,
+                    read.model_id, read.model_revision,
+                    flags, clear_edited=opts.clear_edited,
+                )
+                stats.pages_done += 1
+            except EngineFatalError:
+                raise
+            except (PdfPageDamagedError, EngineError) as exc:
+                log.error("Page %d failed: %s", page.page_index, exc)
+                stats.pages_failed.append(page.page_index)
+                reporter.message(f"Page {page.page_index + 1} failed: {exc}")
             finally:
-                extractor.close()
-    finally:
-        if manager is not None:
-            manager.stop()
+                kind = "born" if page.classification == "born_digital" else "scanned"
+                durations[kind].append(time.monotonic() - started)
+            reporter.page_done(page.page_index)
+            eta = _estimate_eta(targets[n + 1 :], durations)
+            reporter.progress(n + 1, len(targets), eta)
     return stats
 
 

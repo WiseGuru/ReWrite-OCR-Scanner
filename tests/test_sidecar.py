@@ -1,5 +1,6 @@
 import pytest
 
+from rewriteocr.constants import SCHEMA_VERSION
 from rewriteocr.core.models import Flag, PageRecord, Region
 from rewriteocr.core.sidecar import SidecarDB, SidecarError
 
@@ -80,14 +81,51 @@ def test_v1_sidecar_migrates_forward_without_loss(tmp_path):
     db = SidecarDB(path)
     db.check_schema()
     info = db.project_info()
-    assert info.schema_version == 2
+    assert info.schema_version == SCHEMA_VERSION
     assert info.document_mode == "prose"
+    assert info.source_kind == "pdf"
     assert info.source_filename == "old.pdf"
     assert db.get_page(0).extracted_text == "kept text"
     # Re-running is a no-op, not a second ALTER.
     db.check_schema()
-    assert db.project_info().schema_version == 2
+    assert db.project_info().schema_version == SCHEMA_VERSION
     db.close()
+
+
+def test_v2_sidecar_gains_source_kind_and_keeps_its_mode(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "v2.ocrproj"
+    conn = sqlite3.connect(path)
+    conn.executescript(_V1_DDL)
+    conn.execute(
+        "ALTER TABLE project ADD COLUMN document_mode TEXT NOT NULL DEFAULT 'prose'"
+    )
+    conn.execute(
+        "INSERT INTO project VALUES (1, 'h', 'play.pdf', 1, '0.1.0', 2, 't', 't',"
+        " 'screenplay')"
+    )
+    conn.commit()
+    conn.close()
+
+    with SidecarDB(path) as db:
+        db.check_schema()
+        info = db.project_info()
+        # The consent table arrives with the migration and starts empty.
+        assert not db.has_egress_consent("anthropic", "api.anthropic.com", "m")
+    assert (info.schema_version, info.source_kind, info.document_mode) == (
+        SCHEMA_VERSION, "pdf", "screenplay"
+    )
+
+
+def test_egress_consent_is_exact_to_provider_host_and_model(db):
+    db.grant_egress_consent("openai-compatible", "192.168.1.20:8080", "glm-ocr")
+    assert db.has_egress_consent("openai-compatible", "192.168.1.20:8080", "glm-ocr")
+    assert not db.has_egress_consent("openai-compatible", "192.168.1.21:8080", "glm-ocr")
+    assert not db.has_egress_consent("openai-compatible", "192.168.1.20:8080", "other")
+    assert not db.has_egress_consent("openai", "192.168.1.20:8080", "glm-ocr")
+    db.revoke_egress_consent()
+    assert not db.has_egress_consent("openai-compatible", "192.168.1.20:8080", "glm-ocr")
 
 
 def test_page_result_written_atomically_with_flags(db):

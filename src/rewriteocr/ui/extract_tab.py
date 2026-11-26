@@ -18,7 +18,8 @@ from PySide6.QtWidgets import (
 from rewriteocr.jobs.definitions import ExtractJob
 from rewriteocr.pipeline.extract import ExtractOptions, ExtractStats
 from rewriteocr.ui.dialogs.model_dialog import ModelDownloadDialog
-from rewriteocr.ui.state import ProjectContext
+from rewriteocr.ui.dialogs.remote_dialog import RemoteProvidersDialog, confirm_egress
+from rewriteocr.ui.state import REMOTE_CHOICE_PREFIX, ProjectContext
 
 
 def format_eta(seconds: float | None) -> str:
@@ -43,6 +44,9 @@ class ExtractTab(QWidget):
         engine_row.addWidget(QLabel("Engine:"))
         self.engine_combo = QComboBox()
         engine_row.addWidget(self.engine_combo, 1)
+        self.remote_btn = QPushButton("Remote providers...")
+        self.remote_btn.clicked.connect(self._open_remote_dialog)
+        engine_row.addWidget(self.remote_btn)
         self.device_label = QLabel("")
         engine_row.addWidget(self.device_label)
         layout.addLayout(engine_row)
@@ -65,6 +69,13 @@ class ExtractTab(QWidget):
         self.log_list = QListWidget()
         layout.addWidget(self.log_list, 1)
 
+        # Says at all times whether the chosen engine keeps pages on this
+        # computer; a remote choice must never be easy to overlook.
+        self.locality_label = QLabel("")
+        self.locality_label.setWordWrap(True)
+        layout.insertWidget(1, self.locality_label)
+        self.engine_combo.currentIndexChanged.connect(self._on_engine_chosen)
+
         self.start_btn.clicked.connect(self._start)
         self.pause_btn.clicked.connect(self._pause)
         self.resume_btn.clicked.connect(self._resume)
@@ -85,6 +96,42 @@ class ExtractTab(QWidget):
     # -- engine choice -------------------------------------------------------
 
     def _refresh(self) -> None:
+        remembered = self.context.settings.get("engine_choice", "")
+        self.engine_combo.blockSignals(True)
+        self._populate_engines()
+        index = self.engine_combo.findData(remembered)
+        self.engine_combo.setCurrentIndex(max(index, 0))
+        self.engine_combo.blockSignals(False)
+        self._show_locality()
+        self._set_running(False)
+
+    def _remote_choice(self):
+        """The remote selection behind the current combo entry, or None."""
+        choice = self.engine_combo.currentData() or ""
+        if not choice.startswith(REMOTE_CHOICE_PREFIX):
+            return None
+        return self.context.remotes.selection(choice.removeprefix(REMOTE_CHOICE_PREFIX))
+
+    def _on_engine_chosen(self) -> None:
+        self.context.settings.set("engine_choice", self.engine_combo.currentData() or "")
+        self._show_locality()
+
+    def _show_locality(self) -> None:
+        remote = self._remote_choice()
+        if remote is None:
+            self.locality_label.setText("Local: pages stay on this computer.")
+            self.locality_label.setStyleSheet("")
+        else:
+            self.locality_label.setText(
+                f"Remote: scanned pages will be sent to {remote.provider.display_name}"
+                f" ({remote.validated_url().host}). You are asked before each run."
+            )
+            self.locality_label.setStyleSheet("font-weight: bold;")
+
+    def _open_remote_dialog(self) -> None:
+        RemoteProvidersDialog(self.context, self).exec()
+
+    def _populate_engines(self) -> None:
         self.engine_combo.clear()
         selected = self.context.selected_model()
         if selected:
@@ -96,7 +143,11 @@ class ExtractTab(QWidget):
             self.engine_combo.addItem("Tesseract only (lower fidelity)", "tesseract")
         if self.engine_combo.count() == 0:
             self.engine_combo.addItem("Text layer only (no OCR engine installed)", "auto")
-        self._set_running(False)
+        for remote in self.context.remotes.configured():
+            self.engine_combo.addItem(
+                f"Remote: {remote.provider.display_name} ({remote.model})",
+                REMOTE_CHOICE_PREFIX + remote.provider.id,
+            )
 
     def _set_running(self, running: bool) -> None:
         self.start_btn.setEnabled(
@@ -116,10 +167,16 @@ class ExtractTab(QWidget):
         for p in self.context.db.get_pages():
             if p.extracted_text is None and p.classification in counts:
                 counts[p.classification] += 1
-        engine = self.engine_combo.currentData() or "auto"
+        remote = self._remote_choice()
+        to_send = counts["scanned"] + counts["mixed"]
+        if remote is not None and to_send:
+            if not confirm_egress(self, self.context, remote, to_send):
+                return
+        engine = "auto" if remote is not None else self.engine_combo.currentData() or "auto"
         selected = self.context.selected_model()
         if (
             (counts["scanned"] or counts["mixed"])
+            and remote is None
             and engine == "auto"
             and selected is None
         ):
@@ -151,8 +208,13 @@ class ExtractTab(QWidget):
                 if selected is None:
                     return
 
-        opts = ExtractOptions(engine=engine)
-        if selected and engine != "tesseract":
+        opts = ExtractOptions(
+            engine=engine,
+            llama_server_path=self.context.env.llama_server_path,
+            tesseract_path=self.context.env.tesseract_path,
+            remote=remote,
+        )
+        if selected and engine != "tesseract" and remote is None:
             opts.spec, opts.quant_name = selected
         self._job = ExtractJob(
             self.context.pdf_path, self.context.sidecar_path, opts,

@@ -70,6 +70,15 @@ builds and attests all assets; never hand-upload an asset.
    The release page must show the bare tag with all four assets; on a
    public repo the attestation check must also exit 0.
 
+## Packaging notes
+
+`packaging/rewriteocr.spec` lists the `keyring` backends as hidden imports,
+because `keyring` chooses one through entry points at run time and
+PyInstaller's import scan cannot see that. A build that drops them has no
+credential store, and the app then keeps API keys for the session only.
+The manual test pass includes saving a remote provider key, restarting the
+packaged app, and finding the key still there.
+
 ## Local build (for development only, never for publishing)
 
 ```

@@ -4,9 +4,20 @@ Update this doc in the same change as any behavior it describes.
 Everything here is Qt-free and unit-tested; thresholds are named constants
 in their modules and pinned by fixture tests.
 
+## Page sources (`core/page_source.py`)
+
+Triage, extraction and the UI read pages through the `PageSource` protocol
+(text, glyph boxes, image-object boxes, page size, render) and open one
+with `open_source(path)`: a folder is an image project's pages
+(`ImageSequenceSource`), anything else is a PDF (`PdfDocument`). An image
+page has no text layer, so it reports empty text and triage classifies it
+`scanned` by the rule below; nothing special-cases images. Storage and
+limits for image projects are in [DATA-MODEL.md](DATA-MODEL.md).
+
 ## Triage (`core/triage.py`)
 
-Per page: text layer, glyph boxes, and image-object boxes from pypdfium2.
+Per page: text layer, glyph boxes, and image-object boxes from the page
+source.
 
 - Text-layer sanity (`text_sanity`): printable ratio >= 0.95, alphanumeric
   ratio of non-space chars >= 0.50, mean token length in 1.5-15. A present
@@ -52,6 +63,17 @@ Per page: text layer, glyph boxes, and image-object boxes from pypdfium2.
   selected, else Tesseract). While the VLM runs on GPU, Tesseract runs the
   same masked page on a CPU thread for the cross-check flag.
 
+The extractor never constructs an engine. It works against an `EngineSet`
+(`pipeline/engine_factory.py`): a `primary` engine, an optional
+`crosscheck` engine, the `preprocess` values to render with, and a
+`recover` hook. `build_engines` makes the set for a run from
+`ExtractOptions` (model, quant, engine mode, and the `llama_server_path` /
+`tesseract_path` the user configured) and stops the model server when the
+run ends. A caller that passes its own set through `extract_document`'s
+`engines` argument owns its lifetime; the tests do this with fake engines.
+A result that came from a model carries `model_id` and `model_revision`,
+and the page records the first such pair.
+
 ### Region semantics on scanned pages
 
 - `exclude` regions are painted white on the model image before OCR
@@ -72,12 +94,15 @@ Per page: text layer, glyph boxes, and image-object boxes from pypdfium2.
 
 ### Failure handling
 
-`EngineCrashedError` (server died: OOM or crash) triggers a CPU restart of
-llama-server and a retry, at most `MAX_CRASH_RESTARTS=2` per run; the run
-is marked `device_fallback` and the UI shows the device change. Page-level
+`EngineCrashedError` (server died: OOM or crash) calls the engine set's
+`recover` hook (for a local model, a CPU restart of llama-server) and
+retries, at most `MAX_CRASH_RESTARTS=2` times per engine call; the run is
+marked `device_fallback` and the UI shows the device change. A set with no
+`recover` fails the page instead. Page-level
 `PdfPageDamagedError`/`EngineError` mark that page failed and the run
-continues. Cancellation raises out of `JobControl.checkpoint()` between
-pages; committed pages stay.
+continues. `EngineFatalError` means no later page can succeed either, so
+it ends the run; pages already committed stay. Cancellation raises out of
+`JobControl.checkpoint()` between pages; committed pages stay.
 
 ## Flags (`core/flags.py`)
 
@@ -89,6 +114,7 @@ Computed after each page, stored atomically with the result; severity
 | `repetition` | any 5-gram repeating > 4 times, or the last 400 chars form a cycle repeating >= 3 times (string-doubling period check) | the signature VLM failure; detail names the repeated phrase |
 | `low_yield` | output chars < 25% of expected for the page's ink (Otsu ink ratio, ~250 ink px per char at model DPI), ignoring near-blank pages | catches extraction that died mid-page |
 | `engine_disagreement` | normalized (markdown-stripped, lowercased) `difflib` similarity between VLM and Tesseract below 0.80 | only when both engines ran; both texts must be >= 40 chars |
+| `truncated` | an engine result reports it stopped at its output limit (`PageResult.truncated`) | set by remote providers; severity 0.9, because the end of the page is probably missing |
 
 ## Cross-page stitching (`core/stitching.py`)
 
@@ -124,9 +150,19 @@ Markdown is canonical; DOCX renders from it (markdown-it-py token walk into
 python-docx), never independently. Page-break option: none, HTML comment,
 or rule (a real page break in DOCX). Pipe tables become Word tables; HTML
 tables (the table-region output) go through `_HtmlTableGrid`, which
-resolves rowspan/colspan into `cell.merge` calls. Figures embed inline,
+resolves rowspan/colspan into `cell.merge` calls. Table HTML is model
+output, so spans are clamped to the table, an unparsable span counts as 1,
+and a table asking for more than `MAX_TABLE_COLS` (100) columns is written
+as plain text instead of a grid. Figures embed inline,
 with a text placeholder when the file is missing. `edited_text` always
 wins over `extracted_text`.
+
+Stored text is not trusted to be writable as XML. `core/normalize.py`
+drops zero-width characters and everything XML 1.0 cannot carry (C0
+controls other than tab and newline, DEL, lone surrogates, U+FFFE and
+U+FFFF) from engine output before it is stored, and `collect_page_texts`,
+the one function every exporter reads pages through, applies the same
+strip, which covers user edits and projects extracted earlier.
 
 ## Screenplay classification (`core/screenplay.py`)
 

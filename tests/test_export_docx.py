@@ -3,7 +3,7 @@ import pytest
 
 from rewriteocr.core.models import ExportOptions, PageRecord
 from rewriteocr.core.sidecar import SidecarDB
-from rewriteocr.pipeline.export_docx import _HtmlTableGrid, export_docx
+from rewriteocr.pipeline.export_docx import MAX_TABLE_COLS, _HtmlTableGrid, export_docx
 
 
 @pytest.fixture
@@ -105,3 +105,35 @@ def test_html_grid_expansion():
     assert grid[0][0]["master"] == (0, 0)
     assert grid[1][0]["master"] == (0, 0)
     assert grid[1][1]["text"] == "b"
+
+
+def test_rowspan_past_the_last_row_is_clamped_to_the_table():
+    # Model output is untrusted: a span this size must not be allocated (S-7).
+    parser = _HtmlTableGrid()
+    parser.feed(
+        '<table><tr><td rowspan="2000000000">x</td><td>a</td></tr>'
+        "<tr><td>b</td></tr></table>"
+    )
+    grid = parser.grid()
+    assert [len(row) for row in grid] == [2, 2]
+    assert grid[1][0]["master"] == (0, 0)
+    assert grid[1][1]["text"] == "b"
+
+
+def test_unparsable_span_counts_as_one(sidecar, tmp_path):
+    html = '<table><tr><td colspan="wide">a</td><td rowspan="">b</td></tr></table>'
+    sidecar.write_page_result(0, html, "vlm:m", "m", "r", [])
+    out = tmp_path / "span.docx"
+    export_docx(sidecar, out, ExportOptions(fmt="docx", stitch=False))
+    table = docx.Document(str(out)).tables[0]
+    assert [cell.text for cell in table.rows[0].cells] == ["a", "b"]
+
+
+def test_table_wider_than_the_cap_exports_as_text(sidecar, tmp_path):
+    html = f'<table><tr><td colspan="{MAX_TABLE_COLS + 1}">wide cell</td></tr></table>'
+    sidecar.write_page_result(0, html, "vlm:m", "m", "r", [])
+    out = tmp_path / "wide.docx"
+    export_docx(sidecar, out, ExportOptions(fmt="docx", stitch=False))
+    doc = docx.Document(str(out))
+    assert doc.tables == []
+    assert "wide cell" in _texts(doc)

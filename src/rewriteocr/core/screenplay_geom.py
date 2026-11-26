@@ -51,7 +51,8 @@ def line_indents(
     alignment lands on the right line numbers. Returns None when no page
     yielded geometry at all, and None entries for lines that did not align.
     """
-    if pdf_path is None or not Path(pdf_path).exists():
+    # Only a PDF has glyph geometry; an image project's source is a folder.
+    if pdf_path is None or not Path(pdf_path).is_file():
         return None
 
     records = {p.page_index: p for p in sidecar.get_pages()}

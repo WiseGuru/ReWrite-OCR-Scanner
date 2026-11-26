@@ -1,17 +1,19 @@
 # ReWrite OCR Scanner
 
 A desktop application that converts PDFs (born-digital, scanned, or mixed)
-into Markdown, DOCX and screenplay formats using a local vision-language OCR
+and photos of pages into Markdown, DOCX and screenplay formats using a local vision-language OCR
 model, with a human-in-the-loop review and correction workflow. Everything
-runs on your machine; no network access is needed after the one-time model
-download.
+runs on your machine by default; no network access is needed after the
+one-time model download. Pages are sent elsewhere only if you set up a
+remote OCR provider with your own API key and confirm each run.
 
 The design spec lives in [ocr-app-spec.md](ocr-app-spec.md).
 
 ## How it works
 
-1. **Import**: open a PDF. Pages are classified as born-digital (usable text
-   layer), scanned, or mixed. Born-digital pages never touch a model, so a
+1. **Import**: open a PDF, or a set of images (phone photos, scanner
+   output) that become the pages of one project. Pages are classified as
+   born-digital (usable text layer), scanned, or mixed. Born-digital pages never touch a model, so a
    300-page digital PDF finishes in seconds. Mark the document as prose or
    as a screenplay here; that choice decides which formats Export offers.
 2. **Rules** (optional): draw exclude boxes over headers, footers, and margin
@@ -19,7 +21,8 @@ The design spec lives in [ocr-app-spec.md](ocr-app-spec.md).
    range, or a single page. Odd/even scoping handles mirrored book margins.
    Preview shows where boxes land on three sampled pages before you commit.
 3. **Extract**: scanned pages are read by GLM-OCR (default) or LightOnOCR
-   through an embedded llama.cpp server, with Tesseract running a parallel
+   through an embedded llama.cpp server (or, if you choose, by a remote
+   provider: an OpenAI-compatible server, Claude, or Mistral OCR), with Tesseract running a parallel
    cross-check on the CPU. Progress, pause, resume, and cancel are always
    available; completed pages are saved incrementally, so a crash or cancel
    never loses finished work.

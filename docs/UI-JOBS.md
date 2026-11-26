@@ -73,8 +73,35 @@ waits), and `ImportTab.open_path` calls
 encryption probe, so the GUI thread never queues behind a background render
 pass on the pdfium lock while the tabs are being swapped.
 
+## Remote providers in the UI
+
+- `ProjectContext.remotes` is the `RemoteProfiles` store. The Extract
+  tab's "Remote providers..." button opens `RemoteProvidersDialog`
+  (`ui/dialogs/remote_dialog.py`), which saves a profile and emits
+  `model_status_changed` so the engine combo repopulates.
+- The engine combo lists each usable profile with the value
+  `remote:<provider-id>`. The choice is remembered in settings as
+  `engine_choice`, and `ProjectContext.active_remote()` resolves it, which
+  is how the Review tab's re-extract uses the same engine.
+- `ExtractTab.locality_label` states "Local" or "Remote" for the selected
+  engine at all times.
+- `confirm_egress` runs before every extraction or re-extraction that
+  would send a scanned page, and writes the consent row the pipeline
+  requires. Declining submits no job.
+
 ## Import and Export tab behaviors worth knowing
 
+- **Three ways to open a project**, all through `ImportTab._submit_open`
+  and all finishing in `ProjectContext.attach_project`: `OpenProjectJob`
+  for a PDF, `OpenImagesJob` for picked images, and `ReopenImagesJob` for
+  an existing image project chosen from `list_image_projects()`. For an
+  image project the attached source is its page folder
+  (`image_source_dir(sidecar_path)`), which `open_source` reads as an
+  `ImageSequenceSource`.
+- **Picked images become pages in file-name order**, because a file
+  dialog's own order differs by platform. There is no reorder step.
+- **An image project's default export path** is the folder files were last
+  picked from plus the project's slug, since its pages live in app data.
 - **Document type** (prose or screenplay) is a radio pair on Import and a
   combo on Export; both write `project.document_mode` to the sidecar and
   the Export tab re-reads it on `project_opened`. Changing it on Import

@@ -4,13 +4,21 @@ an isolated app data directory for every non-integration test."""
 from __future__ import annotations
 
 import io
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
+import keyring
+import keyring.backends.fail
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 from reportlab.lib.pagesizes import LETTER
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
+
+from rewriteocr.core.models import Capabilities, PageResult, RegionResult
 
 
 @pytest.fixture(autouse=True)
@@ -22,7 +30,12 @@ def _isolated_app_data(request, tmp_path, monkeypatch):
         yield
         return
     monkeypatch.setenv("REWRITEOCR_DATA_DIR", str(tmp_path / "appdata"))
+    # No test may read or write the developer's real credential store. With
+    # no backend, the app falls back to its in-memory key store.
+    previous = keyring.get_keyring()
+    keyring.set_keyring(keyring.backends.fail.Keyring())
     yield
+    keyring.set_keyring(previous)
 
 
 PAGE_W, PAGE_H = LETTER  # 612 x 792 pt
@@ -208,3 +221,100 @@ def mixed_pdf(tmp_path):
 @pytest.fixture
 def garbage_text_pdf(tmp_path):
     return make_garbage_text_pdf(tmp_path / "garbage.pdf")
+
+
+PAGE_TEXT = "The quick brown fox jumps over the lazy dog, twice, for good measure."
+
+
+class FakeEngine:
+    """Returns scripted text and records every image it was shown."""
+
+    def __init__(
+        self,
+        engine_id: str = "fake",
+        min_region_lines: int = 0,
+        model: tuple[str, str] | None = None,
+    ) -> None:
+        self.engine_id = engine_id
+        self.min_region_lines = min_region_lines
+        self.model = model or (None, None)
+        self.page_images = []
+        self.region_calls = []  # (kind, image)
+        self.failures: list[Exception] = []  # raised in order, one per call
+        self.lines_in_any_region = 5
+
+    def capabilities(self) -> Capabilities:
+        return Capabilities(
+            region_conditioned=True,
+            layout_detection=False,
+            bbox_output=False,
+            min_region_lines=self.min_region_lines,
+            output_format="markdown",
+        )
+
+    def _maybe_fail(self) -> None:
+        if self.failures:
+            raise self.failures.pop(0)
+
+    def extract_page(self, image, hints) -> PageResult:
+        self._maybe_fail()
+        self.page_images.append(image)
+        return PageResult(
+            PAGE_TEXT, self.engine_id, model_id=self.model[0], model_revision=self.model[1]
+        )
+
+    def extract_region(self, image, hints) -> RegionResult:
+        self._maybe_fail()
+        self.region_calls.append((hints.kind, image))
+        text = f"{self.engine_id} region {len(self.region_calls)}"
+        return RegionResult(
+            text, self.engine_id, model_id=self.model[0], model_revision=self.model[1]
+        )
+
+    def count_lines_in_region(self, image, x0, y0, x1, y1) -> int:
+        return self.lines_in_any_region
+
+
+class StubProvider:
+    """A local HTTP server that replays scripted responses and records what
+    it was sent."""
+
+    def __init__(self) -> None:
+        self.requests: list[SimpleNamespace] = []
+        self.replies: list[tuple[int, dict[str, str], bytes]] = []
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _serve(self):
+                length = int(self.headers.get("Content-Length", 0))
+                stub.requests.append(
+                    SimpleNamespace(
+                        path=self.path,
+                        headers={k.lower(): v for k, v in self.headers.items()},
+                        body=json.loads(self.rfile.read(length) or b"null"),
+                    )
+                )
+                status, headers, body = stub.replies.pop(0)
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_POST = do_GET = _serve
+
+            def log_message(self, *args):
+                pass
+
+        self._httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
+        self.base_url = f"http://127.0.0.1:{self._httpd.server_port}"
+
+    def reply(self, status: int, body, headers: dict[str, str] | None = None) -> None:
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.replies.append((status, headers or {}, raw))
+
+    def close(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()

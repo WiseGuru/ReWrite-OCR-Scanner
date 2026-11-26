@@ -10,7 +10,7 @@
 
 ### What this is
 
-A desktop application that converts PDFs (born-digital, scanned, or mixed) into Markdown and DOCX using a local vision-language OCR model, with a human-in-the-loop review and correction workflow. Everything runs on the user's machine. No network access is required after model download.
+A desktop application that converts PDFs (born-digital, scanned, or mixed) into Markdown and DOCX using a local vision-language OCR model, with a human-in-the-loop review and correction workflow. Everything runs on the user's machine by default, and no network access is required after model download. A page leaves the machine only when the user configures a remote provider with their own key and confirms the run.
 
 ### The core insight driving the design
 
@@ -18,12 +18,19 @@ Modern OCR is a vision-language model that reads a page image and emits Markdown
 
 ### Non-goals for v1
 
-- Android, iOS, macOS
+- iOS, macOS
 - RTF output
-- Bring-your-own-model (arbitrary GGUF or endpoint)
-- Hosted/cloud OCR providers (BYOK)
+- Bring-your-own-model (arbitrary GGUF)
 - Multi-document batch queues
-- Any form of telemetry or network calls beyond model download
+- Any form of telemetry, or network calls beyond model download and the remote providers a user configures
+
+### In scope beyond the desktop PDF core
+
+Each is designed in its [ROADMAP.md](ROADMAP.md) section, which owns the detail:
+
+- Projects built from photos instead of a PDF (FR-6)
+- Remote OCR providers with the user's own key, including OS credential storage and per-run egress consent (FR-7)
+- A native Android app with full parity, held to the desktop pipeline by a shared conformance suite (FR-8, FR-9)
 
 ### Success criteria
 
@@ -484,9 +491,7 @@ To be stated plainly in the README, because setting them prevents most bug repor
 
 Recorded so the architecture leaves room without building for it now:
 
-- Bring-your-own GGUF and OpenAI-compatible endpoint support (the `Capabilities` interface and JSON manifest already accommodate this)
-- Hosted OCR providers with BYOK, including OS credential storage and per-conversion egress consent
-- Android companion for capture and send
+- Bring-your-own GGUF support (the `Capabilities` interface and JSON manifest already accommodate this)
 - macOS (Homebrew formula path, to avoid Gatekeeper notarization costs)
 - Multi-document batch processing
 - Auto-proposed regions from PP-DocLayout output, with user correction rather than from-scratch drawing

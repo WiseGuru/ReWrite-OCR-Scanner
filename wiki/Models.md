@@ -18,6 +18,9 @@ download). The vision component always downloads alongside the model and
 is never offered in a reduced-quality form, because degrading it visibly
 hurts reading accuracy.
 
+These models run on your own computer. To have scanned pages read by a
+hosted service instead, see [[Remote-Providers]].
+
 ## Downloads
 
 Manage models from the Import tab ("Manage models..."). Downloads show

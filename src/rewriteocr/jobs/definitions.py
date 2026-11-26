@@ -11,9 +11,20 @@ from pathlib import Path
 
 from rewriteocr.config import projects_dir
 from rewriteocr.constants import SIDECAR_SUFFIX
+from rewriteocr.core.image_import import (
+    copy_pages,
+    inspect_images,
+    project_slug,
+    sequence_hash,
+)
 from rewriteocr.core.models import ExportOptions
 from rewriteocr.core.pdf_io import sha256_of_file
-from rewriteocr.core.sidecar import SidecarDB, sidecar_path_for
+from rewriteocr.core.sidecar import (
+    SidecarDB,
+    image_source_dir,
+    sidecar_path_for,
+    sidecar_path_for_images,
+)
 from rewriteocr.jobs.control import JobControl
 from rewriteocr.modelmgr import store
 from rewriteocr.modelmgr.downloader import download_file
@@ -51,6 +62,36 @@ class OpenResult:
     counts: dict[str, int] = field(default_factory=dict)
 
 
+def _scan_by_content_hash(source_hash: str) -> Path | None:
+    for candidate in sorted(projects_dir().glob(f"*{SIDECAR_SUFFIX}")):
+        try:
+            with SidecarDB(candidate) as db:
+                if db.project_info().source_hash == source_hash:
+                    return candidate
+        except Exception:
+            continue
+    return None
+
+
+def _counts(db: SidecarDB) -> dict[str, int]:
+    counts: dict[str, int] = {"born_digital": 0, "scanned": 0, "mixed": 0, "extracted": 0}
+    for p in db.get_pages():
+        counts[p.classification] = counts.get(p.classification, 0) + 1
+        if p.extracted_text is not None:
+            counts["extracted"] += 1
+    return counts
+
+
+def _resumed(path: Path, db: SidecarDB, info) -> OpenResult:
+    return OpenResult(
+        sidecar_path=path,
+        resumed=True,
+        hash_mismatch=False,
+        page_count=info.source_page_count,
+        counts=_counts(db),
+    )
+
+
 class OpenProjectJob(Job):
     """Hash the PDF, find or create the sidecar, triage when new.
 
@@ -78,14 +119,14 @@ class OpenProjectJob(Job):
                 with SidecarDB(in_place) as db:
                     info = db.project_info()
                     db.check_schema()
-                    return self._resumed(in_place, db, info)
+                    return _resumed(in_place, db, info)
 
         if sc_path.is_file():
             with SidecarDB(sc_path) as db:
                 info = db.project_info()
                 db.check_schema()
                 if info.source_hash == source_hash:
-                    return self._resumed(sc_path, db, info)
+                    return _resumed(sc_path, db, info)
             return OpenResult(
                 sidecar_path=sc_path,
                 resumed=False,
@@ -93,13 +134,13 @@ class OpenProjectJob(Job):
                 page_count=0,
             )
 
-        found = self._scan_by_content_hash(source_hash)
+        found = _scan_by_content_hash(source_hash)
         if found is not None:
             with SidecarDB(found) as db:
                 info = db.project_info()
                 db.check_schema()
                 reporter.message("Found existing progress for this file's content.")
-                return self._resumed(found, db, info)
+                return _resumed(found, db, info)
 
         reporter.message("Classifying pages...")
         with SidecarDB(sc_path) as db:
@@ -108,7 +149,7 @@ class OpenProjectJob(Job):
                 self.pdf_path, db, self.control, reporter, password=self.password
             )
             db.set_page_count(len(records))
-            counts = self._counts(db)
+            counts = _counts(db)
             return OpenResult(
                 sidecar_path=sc_path,
                 resumed=False,
@@ -116,15 +157,6 @@ class OpenProjectJob(Job):
                 page_count=len(records),
                 counts=counts,
             )
-
-    def _resumed(self, path: Path, db: SidecarDB, info) -> OpenResult:
-        return OpenResult(
-            sidecar_path=path,
-            resumed=True,
-            hash_mismatch=False,
-            page_count=info.source_page_count,
-            counts=self._counts(db),
-        )
 
     def _migrate_legacy_sidecar(
         self, sc_path: Path, source_hash: str, reporter
@@ -171,25 +203,99 @@ class OpenProjectJob(Job):
             db.rewrite_figure_prefix(old_figs_name, new_figs_name)
         return None
 
-    @staticmethod
-    def _scan_by_content_hash(source_hash: str) -> Path | None:
-        for candidate in sorted(projects_dir().glob(f"*{SIDECAR_SUFFIX}")):
-            try:
-                with SidecarDB(candidate) as db:
-                    if db.project_info().source_hash == source_hash:
-                        return candidate
-            except Exception:
-                continue
-        return None
+class OpenImagesJob(Job):
+    """Validate picked images, find or create their project, triage when new.
 
-    @staticmethod
-    def _counts(db: SidecarDB) -> dict[str, int]:
-        counts: dict[str, int] = {"born_digital": 0, "scanned": 0, "mixed": 0, "extracted": 0}
-        for p in db.get_pages():
-            counts[p.classification] = counts.get(p.classification, 0) + 1
-            if p.extracted_text is not None:
-                counts["extracted"] += 1
-        return counts
+    The project is keyed to the images' content, so picking the same files
+    in the same order resumes it whatever name is given the second time.
+    The pages are copied into app data; attach the project with
+    image_source_dir(result.sidecar_path) as its source."""
+
+    description = "Importing images"
+
+    def __init__(self, image_paths: list[Path], name: str) -> None:
+        super().__init__()
+        self.image_paths = [Path(p) for p in image_paths]
+        self.name = name
+
+    def run(self, reporter) -> OpenResult:
+        reporter.message("Checking images...")
+        images = inspect_images(self.image_paths, self.control.checkpoint)
+        source_hash = sequence_hash(images)
+
+        found = _scan_by_content_hash(source_hash)
+        if found is not None and image_source_dir(found).is_dir():
+            with SidecarDB(found) as db:
+                info = db.project_info()
+                db.check_schema()
+                reporter.message("Found existing progress for these images.")
+                return _resumed(found, db, info)
+
+        sc_path = found or sidecar_path_for_images(project_slug(self.name), source_hash)
+        source_dir = image_source_dir(sc_path)
+        reporter.message("Copying images into the project...")
+        copy_pages(images, source_dir)
+        if found is not None:
+            # The sidecar outlived its page folder; the copy above restored it.
+            with SidecarDB(found) as db:
+                info = db.project_info()
+                db.check_schema()
+                return _resumed(found, db, info)
+
+        reporter.message("Classifying pages...")
+        with SidecarDB(sc_path) as db:
+            db.initialize(source_hash, self.name, 0, source_kind="images")
+            records = run_triage(source_dir, db, self.control, reporter)
+            db.set_page_count(len(records))
+            return OpenResult(
+                sidecar_path=sc_path,
+                resumed=False,
+                hash_mismatch=False,
+                page_count=len(records),
+                counts=_counts(db),
+            )
+
+
+@dataclass(frozen=True)
+class ImageProject:
+    name: str
+    sidecar_path: Path
+    page_count: int
+
+
+def list_image_projects() -> list[ImageProject]:
+    """Image projects whose page folder is present, most recently changed
+    first. A PDF project is reopened by opening its PDF, so only image
+    projects need listing."""
+    found: list[tuple[str, ImageProject]] = []
+    for candidate in projects_dir().glob(f"*{SIDECAR_SUFFIX}"):
+        if not image_source_dir(candidate).is_dir():
+            continue
+        try:
+            with SidecarDB(candidate) as db:
+                info = db.project_info()
+        except Exception:
+            continue
+        if info.source_kind == "images":
+            project = ImageProject(info.source_filename, candidate, info.source_page_count)
+            found.append((info.modified_at, project))
+    return [project for _, project in sorted(found, key=lambda pair: pair[0], reverse=True)]
+
+
+class ReopenImagesJob(Job):
+    """Open an existing image project from its sidecar."""
+
+    description = "Opening project"
+
+    def __init__(self, sidecar_path: Path) -> None:
+        super().__init__()
+        self.sidecar_path = Path(sidecar_path)
+
+    def run(self, reporter) -> OpenResult:
+        with SidecarDB(self.sidecar_path) as db:
+            info = db.project_info()
+            db.check_schema()
+            return _resumed(self.sidecar_path, db, info)
 
 
 class DiscardSidecarJob(Job):
@@ -206,8 +312,9 @@ class DiscardSidecarJob(Job):
             p = Path(str(self.sidecar_path) + suffix)
             p.unlink(missing_ok=True)
         figures = self.sidecar_path.parent / (self.sidecar_path.stem + "_figures")
-        if figures.is_dir():
-            shutil.rmtree(figures, ignore_errors=True)
+        for folder in (figures, image_source_dir(self.sidecar_path)):
+            if folder.is_dir():
+                shutil.rmtree(folder, ignore_errors=True)
 
 
 class ExtractJob(Job):

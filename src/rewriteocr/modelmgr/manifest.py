@@ -121,8 +121,9 @@ def _load_raw(text: str) -> dict:
     return data
 
 
-def load_manifest() -> list[ModelSpec]:
-    """Bundled manifest, overridden by a valid newer copy in the app data dir."""
+def load_raw_manifest() -> dict:
+    """The manifest document in force: the bundled one, overridden by a valid
+    newer copy in the app data dir."""
     bundled = _load_raw(
         resources.files("rewriteocr.resources").joinpath("manifest.json").read_text("utf-8")
     )
@@ -135,7 +136,11 @@ def load_manifest() -> list[ModelSpec]:
                 chosen = user
         except (OSError, ManifestError):
             pass
-    return [_parse_model(m) for m in chosen["models"]]
+    return chosen
+
+
+def load_manifest() -> list[ModelSpec]:
+    return [_parse_model(m) for m in load_raw_manifest()["models"]]
 
 
 def get_model(model_id: str, manifest: list[ModelSpec] | None = None) -> ModelSpec:

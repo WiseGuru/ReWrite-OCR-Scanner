@@ -9,6 +9,8 @@ Classification = Literal["born_digital", "scanned", "mixed"]
 ReviewStatus = Literal["unreviewed", "reviewed", "needs_work"]
 RegionKind = Literal["exclude", "table", "figure", "column", "heading"]
 RegionScope = Literal["all", "odd", "even", "range", "single"]
+# A PDF, or a folder of page images kept in app data.
+SourceKind = Literal["pdf", "images"]
 DocumentMode = Literal["prose", "screenplay"]
 
 
@@ -57,7 +59,7 @@ class Region:
         return out
 
 
-FlagKind = Literal["repetition", "low_yield", "engine_disagreement"]
+FlagKind = Literal["repetition", "low_yield", "engine_disagreement", "truncated"]
 
 
 @dataclass
@@ -75,6 +77,9 @@ class Capabilities:
     bbox_output: bool
     min_region_lines: int
     output_format: Literal["markdown", "html", "json"]
+    # False: the engine has no repeat-penalty knob, so the review tab's
+    # "retry at higher penalty" action does not apply to it.
+    penalty_retry: bool = True
 
 
 @dataclass
@@ -96,6 +101,11 @@ class PageResult:
     markdown: str
     engine_id: str
     duration_s: float = 0.0
+    # Provenance, set by engines that run a model; recorded per page.
+    model_id: str | None = None
+    model_revision: str | None = None
+    # The engine stopped at its output limit, so the text may be cut short.
+    truncated: bool = False
 
 
 @dataclass
@@ -103,6 +113,9 @@ class RegionResult:
     markdown: str
     engine_id: str
     duration_s: float = 0.0
+    model_id: str | None = None
+    model_revision: str | None = None
+    truncated: bool = False
 
 
 @dataclass
@@ -133,6 +146,7 @@ class ProjectInfo:
     created_at: str
     modified_at: str
     document_mode: DocumentMode = "prose"
+    source_kind: SourceKind = "pdf"
 
 
 # Screenplay element stream. Built at export time by core/screenplay.py from

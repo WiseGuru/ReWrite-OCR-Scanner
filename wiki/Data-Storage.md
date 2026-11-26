@@ -8,7 +8,7 @@ application data lives in one per-user folder:
 
 | Subfolder | Contents |
 |---|---|
-| `projects/` | one `.ocrproj` project file per PDF, plus its extracted figure images |
+| `projects/` | one `.ocrproj` project file per document, its extracted figure images, and for a project made from images a copy of those images |
 | `models/` | downloaded model weights |
 | `profiles/` | saved region profiles |
 | `logs/` | application and model-runtime logs |
@@ -26,6 +26,19 @@ it survives moving or renaming the PDF. If the PDF's *content* changes
 (for example, it was regenerated), the app warns that your saved progress
 belongs to a different version and offers to open read-only or discard the
 old progress.
+
+A project made from images is recognized the same way: selecting the same
+images in the same order resumes it. Because the app keeps its own copy of
+the pages, it can also be reopened from **Reopen image project...** on the
+Import tab without the original files.
+
+## API keys
+
+A key for a remote OCR provider is kept in your operating system's
+credential store (Windows Credential Manager, or the Secret Service on
+Linux), not in the data folder. Deleting the data folder does not remove
+it; use **Remove this provider** in the Remote providers dialog. See
+[[Remote-Providers]].
 
 ## Uninstalling and cleanup
 

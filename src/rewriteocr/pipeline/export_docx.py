@@ -26,6 +26,17 @@ log = logging.getLogger("rewriteocr.docx")
 
 MAX_LIST_LEVEL = 3
 IMAGE_WIDTH_IN = 6.0
+# Table HTML is model output, so its spans size nothing unchecked. A wider
+# table than this is exported as text instead of a grid.
+MAX_TABLE_COLS = 100
+
+
+def _span(raw: str | None) -> int:
+    """A rowspan/colspan attribute as a positive int; anything else is 1."""
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return 1
 
 
 class _HtmlTableGrid(HTMLParser):
@@ -46,8 +57,8 @@ class _HtmlTableGrid(HTMLParser):
             self._current_cell = {
                 "text": "",
                 "header": tag == "th",
-                "rowspan": max(1, int(attrs.get("rowspan", 1) or 1)),
-                "colspan": max(1, int(attrs.get("colspan", 1) or 1)),
+                "rowspan": _span(attrs.get("rowspan")),
+                "colspan": _span(attrs.get("colspan")),
             }
         elif tag == "br" and self._current_cell is not None:
             self._current_cell["text"] += "\n"
@@ -65,15 +76,17 @@ class _HtmlTableGrid(HTMLParser):
         if self._current_cell is not None:
             self._current_cell["text"] += data
 
+    def width(self) -> int:
+        """Column count the widest row asks for, before any clamping."""
+        return max((sum(c["colspan"] for c in row) for row in self.rows), default=0)
+
     def grid(self) -> list[list[dict | None]]:
         """Expand spans into a rectangular grid. Each occupied slot holds
         {'text', 'header', 'master': (r, c)}; continuation slots point at
-        their master."""
+        their master. Spans are clamped to the table, as a browser does."""
         if not self.rows:
             return []
-        n_cols = 0
-        for row in self.rows:
-            n_cols = max(n_cols, sum(c["colspan"] for c in row))
+        n_rows, n_cols = len(self.rows), self.width()
         grid: list[list[dict | None]] = []
         pending: dict[tuple[int, int], dict] = {}
         for r, row in enumerate(self.rows):
@@ -89,17 +102,18 @@ class _HtmlTableGrid(HTMLParser):
                 if cell is None:
                     break
                 master = {"text": cell["text"].strip(), "header": cell["header"], "master": (r, c)}
-                for dr in range(cell["rowspan"]):
-                    for dc in range(cell["colspan"]):
+                rowspan = min(cell["rowspan"], n_rows - r)
+                colspan = min(cell["colspan"], n_cols - c)
+                for dr in range(rowspan):
+                    for dc in range(colspan):
                         slot = {"text": "", "header": cell["header"], "master": (r, c)}
                         if dr == 0 and dc == 0:
                             slot = master
                         if dr == 0:
-                            if c + dc < n_cols:
-                                grid[r][c + dc] = slot
+                            grid[r][c + dc] = slot
                         else:
                             pending[(r + dr, c + dc)] = slot
-                c += cell["colspan"]
+                c += colspan
         return grid
 
 
@@ -275,13 +289,23 @@ class DocxRenderer:
                     for run in para.runs:
                         run.bold = True
 
+    def _table_as_text(self, html: str) -> None:
+        self.doc.add_paragraph(re.sub(r"<[^>]+>", " ", html).strip())
+
     def _html_table(self, html: str) -> None:
         parser = _HtmlTableGrid()
         try:
             parser.feed(html)
         except Exception as exc:
-            log.warning("HTML table parse failed: %s", exc)
-            self.doc.add_paragraph(re.sub(r"<[^>]+>", " ", html).strip())
+            log.warning("HTML table parse failed: %s", type(exc).__name__)
+            self._table_as_text(html)
+            return
+        if parser.width() > MAX_TABLE_COLS:
+            log.warning(
+                "HTML table asks for %d columns (cap %d); exported as text",
+                parser.width(), MAX_TABLE_COLS,
+            )
+            self._table_as_text(html)
             return
         grid = parser.grid()
         if not grid:

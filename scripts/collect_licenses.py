@@ -30,6 +30,16 @@ from pathlib import Path
 RUNTIME_PACKAGES = [
     "pypdfium2", "pillow", "numpy",
     "python-docx", "markdown-it-py", "mdurl", "typing_extensions", "lxml",
+    # Remote providers: the Anthropic SDK and its HTTP stack.
+    "anthropic", "httpx2", "httpcore2", "h11", "anyio", "sniffio", "idna",
+    "truststore", "pydantic", "pydantic_core", "annotated-types",
+    "typing-inspection", "jiter", "docstring_parser", "opentelemetry-api",
+    # API key storage. Which backend packages are installed depends on the
+    # platform: SecretStorage and its dependencies on Linux, pywin32-ctypes
+    # on Windows. A package absent on the build machine is skipped.
+    "keyring", "jaraco.classes", "jaraco.context", "jaraco.functools",
+    "more-itertools", "SecretStorage", "jeepney", "cryptography", "cffi",
+    "pycparser", "pywin32-ctypes",
 ]
 
 QT_PACKAGES = ["PySide6", "shiboken6"]

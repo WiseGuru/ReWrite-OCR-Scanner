@@ -10,7 +10,7 @@ All thresholds are named constants here and pinned by tests.
 from __future__ import annotations
 
 from rewriteocr.core.models import TriageResult
-from rewriteocr.core.pdf_io import PdfDocument
+from rewriteocr.core.page_source import PageSource
 
 # Below this many characters the text layer is treated as absent.
 MIN_TEXT_CHARS = 25
@@ -65,7 +65,7 @@ def _union_area(boxes: list[tuple[float, float, float, float]], grid: int = 64) 
     return sum(cells) / (grid * grid)
 
 
-def classify_page(doc: PdfDocument, index: int) -> TriageResult:
+def classify_page(doc: PageSource, index: int) -> TriageResult:
     text = doc.page_text(index)
     sane, printable_ratio, alnum_ratio = text_sanity(text)
 

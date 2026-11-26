@@ -18,7 +18,13 @@ a = Analysis(
     [str(src / "rewriteocr" / "app.py")],
     pathex=[str(src)],
     datas=datas,
-    hiddenimports=[],
+    # keyring picks its backend through entry points at run time, which the
+    # import scan cannot see.
+    hiddenimports=[
+        "keyring.backends.SecretService",
+        "keyring.backends.Windows",
+        "keyring.backends.fail",
+    ],
     excludes=[
         "tkinter",
         "PySide6.QtWebEngineCore",

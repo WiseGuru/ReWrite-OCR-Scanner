@@ -13,13 +13,17 @@ from PySide6.QtGui import QImage, QPixmap
 
 from rewriteocr.config import Settings
 from rewriteocr.constants import PAGE_PIXMAP_CACHE_SIZE, THUMBNAIL_DPI
-from rewriteocr.core.pdf_io import PdfDocument
+from rewriteocr.core.page_source import PageSource, open_source
 from rewriteocr.core.preprocess import apply_deskew
 from rewriteocr.core.sidecar import SidecarDB
 from rewriteocr.engines.probe import EnvironmentStatus, probe_environment
+from rewriteocr.engines.remote.engine import RemoteSelection
+from rewriteocr.engines.remote.profiles import RemoteProfiles
+from rewriteocr.engines.remote.secrets import open_secret_store
 from rewriteocr.jobs.queue import JobQueue
 from rewriteocr.modelmgr import store
 from rewriteocr.modelmgr.manifest import ModelSpec, load_manifest
+from rewriteocr.modelmgr.providers import load_providers
 
 log = logging.getLogger("rewriteocr.ui")
 
@@ -62,6 +66,10 @@ class _PageRenderWorker(QObject):
             log.warning("Page render failed (page %d): %s", index, exc)
 
 
+# Engine-combo values that name a remote provider: this prefix plus its id.
+REMOTE_CHOICE_PREFIX = "remote:"
+
+
 class ProjectContext(QObject):
     project_opened = Signal()
     project_closed = Signal()
@@ -85,12 +93,13 @@ class ProjectContext(QObject):
             self.settings.get("llama_server_path"), self.settings.get("tesseract_path")
         )
         self.manifest: list[ModelSpec] = load_manifest()
+        self.remotes = RemoteProfiles(self.settings, open_secret_store(), load_providers())
 
         self.pdf_path: Path | None = None
         self.password: str | None = None
         self.sidecar_path: Path | None = None
         self.db: SidecarDB | None = None
-        self.doc: PdfDocument | None = None
+        self.doc: PageSource | None = None
         self.read_only = False
         self.device = "none"
 
@@ -121,7 +130,7 @@ class ProjectContext(QObject):
         self.pdf_path = pdf_path
         self.password = password
         self.sidecar_path = sidecar_path
-        self.doc = PdfDocument(pdf_path, password=password)
+        self.doc = open_source(pdf_path, password=password)
         self.db = SidecarDB(sidecar_path)
         self.read_only = read_only
         self._render_cache.clear()
@@ -167,6 +176,14 @@ class ProjectContext(QObject):
             chosen = quant if quant in names else names[0]
             return spec, chosen
         return None
+
+    def active_remote(self) -> RemoteSelection | None:
+        """The remote provider chosen on the Extract tab, while it is still
+        configured. None means extraction is local."""
+        choice = self.settings.get("engine_choice", "")
+        if not isinstance(choice, str) or not choice.startswith(REMOTE_CHOICE_PREFIX):
+            return None
+        return self.remotes.selection(choice.removeprefix(REMOTE_CHOICE_PREFIX))
 
     def set_selected_model(self, model_id: str, quant_name: str) -> None:
         self.settings.set("model_id", model_id)

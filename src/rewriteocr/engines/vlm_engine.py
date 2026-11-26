@@ -20,7 +20,7 @@ from rewriteocr.core.models import (
     RegionHints,
     RegionResult,
 )
-from rewriteocr.engines.base import EngineCrashedError, EngineError
+from rewriteocr.engines.base import EngineCrashedError, EngineError, error_type
 from rewriteocr.engines.llama_server import LlamaServerManager, ServerState
 from rewriteocr.modelmgr.manifest import ModelSpec
 
@@ -51,12 +51,18 @@ class VLMEngine:
 
     def extract_page(self, image: Image.Image, hints: PageHints) -> PageResult:
         text, dt = self._complete(image, self.spec.prompt.page, hints.repeat_penalty_override)
-        return PageResult(markdown=text, engine_id=self.engine_id, duration_s=dt)
+        return PageResult(
+            markdown=text, engine_id=self.engine_id, duration_s=dt,
+            model_id=self.spec.id, model_revision=self.spec.revision,
+        )
 
     def extract_region(self, image: Image.Image, hints: RegionHints) -> RegionResult:
         prompt = self.spec.prompt.table if hints.kind == "table" else self.spec.prompt.region
         text, dt = self._complete(image, prompt, None)
-        return RegionResult(markdown=text, engine_id=self.engine_id, duration_s=dt)
+        return RegionResult(
+            markdown=text, engine_id=self.engine_id, duration_s=dt,
+            model_id=self.spec.id, model_revision=self.spec.revision,
+        )
 
     def _complete(
         self, image: Image.Image, prompt: str, repeat_penalty_override: float | None
@@ -89,10 +95,12 @@ class VLMEngine:
             with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_S) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            detail = error_type(exc.read())
             if not self.server.is_alive():
                 raise EngineCrashedError(f"llama-server died during request: {detail}") from exc
             raise EngineError(f"VLM request failed ({exc.code}): {detail}") from exc
+        except ValueError as exc:
+            raise EngineError("VLM response was not valid JSON.") from exc
         except (urllib.error.URLError, OSError, TimeoutError) as exc:
             if not self.server.is_alive():
                 raise EngineCrashedError(f"llama-server died during request: {exc}") from exc
@@ -101,5 +109,6 @@ class VLMEngine:
         try:
             text = body["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
-            raise EngineError(f"Unexpected completion response shape: {body}") from exc
+            shape = sorted(body) if isinstance(body, dict) else type(body).__name__
+            raise EngineError(f"Unexpected completion response shape: {shape}") from exc
         return text.strip(), duration

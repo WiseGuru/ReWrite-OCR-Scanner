@@ -53,6 +53,10 @@ Current version: **0.1.0**.
 | FR-2 | Lower the Linux glibc floor (build on the oldest available runner) | 2026-08-19 | Awaiting owner decision on target distros |
 | FR-3 | Screenplay exporters: Fountain, Final Draft (.fdx), styled DOCX | 2026-08-24 | Built and unit-tested; awaiting the manual pass in real Final Draft and Word |
 | FR-4 | Per-line geometry on scanned pages, for the screenplay classifier | 2026-08-24 | Unbuilt. Sized below; born-digital geometry shipped with FR-3 |
+| FR-6 | Photo import: a project built from several images instead of a PDF | 2026-11-26 | Desktop side built and tested, not yet committed. Remaining: the manual pass with real phone photos |
+| FR-7 | Remote OCR providers with the user's own key (BYOK): OpenAI-compatible URL, Anthropic, Mistral OCR | 2026-11-26 | Desktop side built and tested with its controls, not yet committed. Remaining: a run against each real service, and the packaged-app key check |
+| FR-8 | Shared conformance suite: pure-logic tests as JSON fixtures both the Python and Kotlin suites run | 2026-11-26 | Unbuilt. Designed below; follows FR-6 and FR-7 so the fixtures record final behavior |
+| FR-9 | Android app: native Kotlin, full parity with desktop | 2026-11-26 | Unbuilt. Starts with a feasibility spike on a real device; sized below |
 
 ## Feature requests, closed: shipped, resolved or declined
 
@@ -77,6 +81,18 @@ Every Request link points into [docs/closed/](docs/closed/).
 
 | # | Finding | Severity | Found | State |
 |---|---------|----------|-------|-------|
+| S-1 | A provider API key stored on desktop could be read from disk, logs or error text | High | 2026-11-26 | Control built and unit-tested on desktop, not yet committed. Close once it ships |
+| S-2 | A provider API key stored on Android could be read from app storage or a backup | High | 2026-11-26 | Not exposed today: arrives with FR-9. Control designed below |
+| S-3 | A user-supplied provider URL could send a key or pages in cleartext, or to an unintended host | High | 2026-11-26 | Control built and unit-tested on desktop, not yet committed. Close once it ships |
+| S-4 | An HTTP redirect from a provider could carry the API key to another host | High | 2026-11-26 | Control built and unit-tested on desktop, not yet committed. Close once it ships |
+| S-5 | Page images could leave the machine without the user knowing which provider receives them | High | 2026-11-26 | Control built and unit-tested on desktop, not yet committed. Close once it ships |
+| S-6 | A crafted PDF or image could exhaust memory or corrupt a native decoder | Medium | 2026-11-26 | Image side controlled (caps, decoder allowlist), not yet committed. PDFs are still opened with no size, page or pixel cap |
+| S-7 | Model output could force a huge allocation or break an export | Medium | 2026-11-26 | Control built and unit-tested, not yet committed: spans capped, XML-invalid characters stripped. Close once it ships |
+| S-8 | A provider response could exhaust memory or hang a run | Medium | 2026-11-26 | Control built and unit-tested on desktop, not yet committed. Close once it ships |
+| S-9 | Page text could be written to the log file | Medium | 2026-11-26 | Control built and unit-tested, not yet committed: the VLM engine no longer quotes a response body. Close once it ships |
+| S-10 | Android backup or device transfer could copy documents and keys off the device | Medium | 2026-11-26 | Not exposed today: arrives with FR-9. Control designed below |
+| S-11 | Android could send pages over cleartext HTTP to a non-local host | Medium | 2026-11-26 | Not exposed today: arrives with FR-9. Control designed below |
+| S-12 | Another Android app could reach an internal component or read an exported file | Medium | 2026-11-26 | Not exposed today: arrives with FR-9. Control designed below |
 
 ## Security findings, closed: fixed, accepted or declined
 
@@ -174,3 +190,257 @@ born-digital and scanned. The born-digital path already classifies correctly
 from geometry; the scanned path falls back to lexical rules that handle
 standard formatting but misread a line of uppercase action as a character
 cue.
+
+## FR-6: photo import
+
+**Request**: build a project from several pictures (phone photos, scans
+saved as images) instead of a PDF, on desktop and on Android.
+
+**The part that was not obvious**: every pipeline entry point takes a
+`pdf_path` and opens `core/pdf_io.PdfDocument` directly, and a sidecar is
+named from the SHA-1 of the PDF's absolute path. An image project has no
+single file, so identity, storage and reopening all need a new answer.
+
+**Design**:
+
+- A `PageSource` protocol in `core/page_source.py` that `PdfDocument`
+  already satisfies, an `ImageSequenceSource` beside it, and one
+  `open_source` factory replacing each direct `PdfDocument(...)` call.
+- Images are copied into app data at import
+  (`projects/<stem>_source/p0001.<ext>`). The originals are never touched,
+  and a copy is the only option on Android, where a picked photo is a
+  content URI that expires.
+- Identity is content-keyed: the project hash is a SHA-256 over the
+  per-image digests in page order, so the same photos in the same order
+  reopen the same project.
+- Triage classifies every image page as scanned without asking for a text
+  layer.
+- Image projects cannot be reopened by picking a file, so the Import tab
+  gains a recent-projects list.
+
+**Traps**: page size in points needs a DPI, and phone photos carry none
+that means anything, so a page is defined as 11 inches on its longest edge
+and a test pins that. EXIF orientation is applied on decode in one place;
+the stored copy is byte for byte, which is what keeps the project hash
+equal to a hash of the originals. The stored file extension comes from the
+decoded image type, never from the display name.
+
+**Built on desktop**: as-built behavior is in
+[docs/DATA-MODEL.md](docs/DATA-MODEL.md). Pages follow file-name order; a
+reorder step was left out because a rename does the same job.
+
+**Out of scope for the first cut**: adding or reordering pages after import
+(it changes the project hash), multi-frame TIFF, and HEIC on desktop, which
+needs a codec dependency whose license has not been checked.
+
+## FR-7: remote OCR providers with the user's own key
+
+**Request**: let a user send scanned pages to a hosted model with their own
+API key, on desktop and on Android. Three adapters: an OpenAI-compatible
+base URL (which also reaches a llama-server on another machine), Anthropic
+through the official SDK, and Mistral's dedicated OCR endpoint.
+
+**Why it is more than an HTTP client**: the app promises that nothing leaves
+the machine. This item changes that promise to "local by default", so every
+path by which a key or a page can leave is filed as its own finding (S-1,
+S-3, S-4, S-5, S-8), and the "no open High" release gate holds the feature
+back until each control is in.
+
+**Prerequisites, done first and useful on their own**:
+
+- `pipeline/extract.py` constructs `LlamaServerManager` and finds Tesseract
+  itself, and its crash handling restarts llama-server on CPU. Engines move
+  behind an injected `EngineSet` built by `pipeline/engine_factory.py`, with
+  a `recover` hook that remote engines leave empty.
+- The `llama_server_path` and `tesseract_path` settings reach only the
+  startup probe; extraction looks on PATH alone. The factory passes both.
+- Per-page provenance is written only when the engine id starts with
+  `vlm:`. Results carry their own model id instead.
+- The scanned region path has no unit coverage. A fake engine test covers
+  it before anything is moved.
+
+**Design**: one `RemoteEngine` implementing `OCREngine`, with a transport
+per provider. The engine owns everything that must behave identically
+(size caps, the consent check, provenance, error mapping), and a transport
+owns only the wire shape. Providers are described in a `providers` array in
+`manifest.json`, separate from the local `models`, so `ModelSpec` keeps
+requiring a pinned revision and hash.
+
+**Options considered and rejected**, so they are not re-proposed:
+
+- **One engine class per provider.** Rejected: the shared behavior is the
+  security-relevant part, and three copies of it would drift.
+- **Describing a remote provider as a `ModelSpec`.** Rejected: a hosted
+  model has no revision, quant or mmproj to pin, and loosening those fields
+  would weaken the rule that every local weight is verified by hash.
+- **Calling Claude through the OpenAI-compatible adapter.** Rejected: the
+  native Messages API reports refusals and truncation through `stop_reason`,
+  which a compatibility layer hides.
+- **A plaintext key file when no OS credential store exists.** Rejected: the
+  key is held in memory for the session instead, with a visible notice.
+
+**Traps**: an authentication failure must stop the run, not fail every page
+in turn at one paid request each. A remote error must never reach the
+CPU-restart path. `repeat_penalty` and `repeat_last_n` are llama.cpp
+extensions that strict OpenAI-compatible servers reject.
+
+**Dependencies this adds**: `anthropic` and `keyring`. Both trees are MIT,
+BSD and Apache licensed and pass the license gate as it stands. The owner
+agreed on 2026-11-26 to admit MPL-2.0 if the SDK needed `certifi`; the
+current SDK does not, so the gate was not widened.
+
+**Built on desktop**: as-built structure is in
+[docs/ENGINES.md](docs/ENGINES.md) and the controls in
+[docs/SECURITY.md](docs/SECURITY.md). Two things differ from the design
+above. A page's provider and host are recorded inside `engine_used`
+(`remote:<provider>@<host>`) instead of in new columns. And a profile for
+a llama-server on the user's network does not send llama.cpp's repeat
+penalty, so a small OCR model served that way runs with the server's own
+default; a per-profile option for it is unbuilt.
+
+**Not verified**: no request has been made to a real OpenAI, Anthropic or
+Mistral endpoint. The adapters are tested against a local stub server and
+a stub SDK client. Mistral's size limits and error bodies are not
+documented, so its errors are classified by status code alone.
+
+## FR-8: shared conformance suite
+
+**Request**: keep the Python pipeline and the Kotlin port (FR-9) from
+drifting apart.
+
+**Design**: a top-level `conformance/` directory of JSON cases, each naming
+a function, an input and the expected output. Python is the reference
+implementation: a script records the expected values, CI regenerates them
+and fails on any difference, and both the pytest suite and the Kotlin test
+suite run every case. A behavior change on one side fails the other until
+it is ported.
+
+**What cannot be shared**: image resampling differs between Pillow and
+Android's bitmap code, so those cases assert output dimensions only.
+
+**Trap**: a Python string is a sequence of code points and a Kotlin string
+is UTF-16, so `isalnum`, `lower()` and regex classes can disagree outside
+the Basic Multilingual Plane. The fixtures include such text on purpose.
+
+## FR-9: Android app
+
+**Request**: the same workflow on a phone or tablet: import a PDF or
+gallery photos, draw regions, extract locally or through FR-7, review,
+export.
+
+**Decisions taken with the owner on 2026-11-26**:
+
+- **Native Kotlin, not the Python core embedded with Chaquopy.** Embedding
+  would have shared one implementation, and its speed cost is negligible
+  because model inference dominates and is native either way. It was
+  declined for device reach: Python on Android is 64-bit only and needs a
+  native wheel per ABI for PDFium, Pillow, numpy and lxml. FR-8 is the
+  price of that choice.
+- **Full parity in the first release**, including the region canvas.
+- **Local models are the ones already in the manifest.** No Gemma variant.
+- **Distributed as a signed APK on GitHub releases, built to Google Play's
+  rules** so a Play listing can follow.
+
+**Sizing**: roughly 4,000 lines of pipeline logic to port, a new Compose UI
+for five screens and a touch canvas, and four native integrations. It lives
+in this repo under `android/` because it needs `manifest.json` and the
+FR-8 fixtures.
+
+**Unknowns the spike must settle before any app code**:
+
+- llama.cpp with a vision projector (the `mtmd` library) built for Android
+  and running GLM-OCR on a real phone. The owner's other Android project
+  vendors a llama.cpp copy without it, so this is new work. If it fails,
+  Android ships with remote providers only until it is solved.
+- A PDFium binding that exposes a box per character, which triage and
+  born-digital extraction need and Android's built-in renderer lacks.
+- Tesseract line boxes, the Anthropic Java SDK under R8, opening a desktop
+  `.ocrproj` on device, and a foreground-service type that survives a long
+  run and passes Play review.
+
+## S-1: provider API key on desktop
+
+**Control**: the key lives in the OS credential store through `keyring`.
+With no store available it is held in memory for the session, with a
+visible notice. It is never written to `settings.json`, the sidecar, a log,
+a URL or an exception message, and the entry field masks it.
+
+## S-2: provider API key on Android
+
+**Control**: AES-GCM under a key held in the Android Keystore, ciphertext
+in private preferences. A failed decrypt clears the entry.
+
+## S-3: user-supplied provider URL
+
+**Control**: `https` only. Plain `http` is accepted for a loopback address,
+or for a private-range IP literal behind an explicit per-profile opt-in.
+URLs carrying user info, a query or a fragment are rejected. A stored key
+is bound to the origin it was entered for, so editing the host does not
+reuse it.
+
+## S-4: redirects carrying the key
+
+**Control**: no API call follows a redirect. Python's standard opener
+follows them and re-sends request headers, so the adapters install an
+opener that refuses. The Anthropic base URL is not user-editable.
+
+## S-5: pages leaving the machine
+
+**Control**: consent is stored per project and confirmed per run, in a
+dialog naming the provider, host, model and page count. The check is made
+where engines are built, not only in the UI. Born-digital pages never
+leave. Each page records the provider, host and model that produced it,
+and the Extract tab shows whether the selected engine is local or remote.
+
+## S-6: crafted files into native decoders
+
+**Control**: caps on file size, page count and decoded pixels; image type
+taken from magic bytes; decoding off the UI thread. On Android a picked
+file is copied into private storage under a generated name before anything
+parses it.
+
+## S-7: model output into exports
+
+**Found**: the DOCX table parser took `rowspan` and `colspan` from model
+output with no bound and allocated a slot per spanned cell, and a control
+character in stored text made the DOCX exporters raise and the FDX exporter
+write a file that does not parse.
+
+**Control**: spans are clamped to the table and a table asking for more
+than 100 columns is exported as text. Characters XML cannot carry are
+dropped when engine output is stored and again where exporters read page
+text. Model output is only ever shown in a plain-text editor, never
+rendered as HTML.
+
+## S-8: provider responses
+
+**Control**: every response is read through a byte cap and validated
+against the expected shape before use. Every call has a timeout and checks
+for cancellation.
+
+## S-9: page text in logs
+
+**Found**: `engines/vlm_engine.py` put up to 500 characters of an error
+body, and the whole of an unexpected response, into exception text that is
+logged and shown in the Extract tab.
+
+**Control**: logs carry lengths, ids, status codes and hosts, never content.
+A VLM error names the status and the server's error type, and an
+unexpected response is described by its top-level keys.
+
+## S-10: Android backups
+
+**Control**: backup is disabled, and the data-extraction rules exclude
+every domain from both cloud backup and device transfer.
+
+## S-11: Android cleartext traffic
+
+**Control**: cleartext is off by default. The local-network opt-in from S-3
+is enforced on the resolved peer address by an interceptor, because the
+platform's XML network policy cannot express private address ranges.
+
+## S-12: Android exported components
+
+**Control**: only the launcher activity and the share and open intent
+filters are exported. The extraction service is not. Exports reach other
+apps through a FileProvider with per-URI grants.

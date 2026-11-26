@@ -32,11 +32,17 @@ overview; user documentation lives in [wiki/](wiki/).
   is not thread-safe, even across documents).
 - The embedded llama-server probe-binds upward from port **18131**; 18099
   and 18110 belong to other local pipelines, never use them here.
+- A page leaves the machine only through `engines/remote/`, and only after
+  `extract_document` finds a consent row for that provider, host and
+  model. API keys live in the OS credential store, never in settings, the
+  sidecar or a log. No HTTP call to a provider follows a redirect.
+- Errors and logs carry statuses, ids and lengths, never page text or a
+  response body.
 
 ## Subsystems (deep docs in docs/)
 
 - **Data and storage**: app-data layout, sidecar schema/invariants, project
-  naming, legacy migration, figures, profiles. See
+  naming, image projects, legacy migration, figures, profiles. See
   [docs/DATA-MODEL.md](docs/DATA-MODEL.md).
 - **Pipeline**: triage thresholds, deskew, extraction dispatch, region
   semantics (explicit-layout vs carve-out), flag formulas, stitching,
@@ -44,8 +50,11 @@ overview; user documentation lives in [wiki/](wiki/).
   born-digital indent oracle, exporters. See
   [docs/PIPELINE.md](docs/PIPELINE.md).
 - **Engines and models**: llama-server lifecycle (ports, identity check,
-  CPU fallback, teardown), VLM/Tesseract roles, manifest contract,
-  downloader. See [docs/ENGINES.md](docs/ENGINES.md).
+  CPU fallback, teardown), VLM/Tesseract roles, remote providers and
+  their transports, manifest contract, downloader. See
+  [docs/ENGINES.md](docs/ENGINES.md).
+- **Security**: trust boundaries, key storage, URL policy, egress consent,
+  response and file limits. See [docs/SECURITY.md](docs/SECURITY.md).
 - **UI and jobs**: threading model, job/reporter signal flow, tabs, review
   behaviors, annotation canvas. See [docs/UI-JOBS.md](docs/UI-JOBS.md).
 - **Releases**: prerelease-first tag-driven flow, asset names, version
